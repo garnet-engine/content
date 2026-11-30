@@ -6,4 +6,5 @@ description: Reopenable revision-bound byte sources using Crystal IO
 
 dependencies:
   garnet-jobs:
-    path: ../jobs
+    github: garnet-engine/jobs
+    branch: main
