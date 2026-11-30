@@ -1,0 +1,431 @@
+require "json"
+require "uuid"
+
+module Garnet::Content
+  # Reports an invalid asset reference, sidecar or database operation.
+  class AssetError < Error
+  end
+
+  # Tracks the editable source assets of a project directory.
+  #
+  # Each tracked file has a sidecar named `<file>.garnet.json` beside it:
+  #
+  # ```json
+  # {"guid": "8d0c…", "kind": "scene", "id": "example.gate_scene", "settings": {}}
+  # ```
+  #
+  # * `guid` is the stable identity. It survives renames and moves as long as
+  #   the sidecar moves with its file (see `#move`).
+  # * `kind` selects the registered `Importer`.
+  # * `id` is an optional readable logical ID. Code and documents can refer to
+  #   an asset by its `id` or its GUID (`Entry#reference` prefers the `id`).
+  # * `settings` are the per-asset import settings.
+  #
+  # `#scan` creates sidecars for new files whose extension belongs to a
+  # registered importer, records each file's SHA-256 revision, runs the
+  # importer's dependency extraction hook and reports what changed. Directories
+  # starting with `.` are skipped; derived artifacts live in `.garnet/artifacts`
+  # by default.
+  #
+  # ```
+  # database = Garnet::Content::AssetDatabase.new("assets")
+  # database.register(MyTextureImporter.new)
+  # database.scan
+  # database.kind?("ui/button")           # => "texture"
+  # database.import("ui/button")          # => cached derived artifact
+  # database.dependents("ui/button")      # => assets that reference it
+  # loader = Garnet::Content::Loader.new(database.manifest, database.root)
+  # ```
+  class AssetDatabase
+    # The suffix appended to a tracked file's name to form its sidecar.
+    SIDECAR = ".garnet.json"
+
+    # Describes one asset change found by `#scan`.
+    enum ChangeKind
+      Added
+      Modified
+      Moved
+      Removed
+    end
+
+    # One change reported by `#scan`.
+    record Change, kind : ChangeKind, guid : String, reference : String, path : String, previous_path : String? = nil
+
+    # One tracked asset.
+    class Entry
+      # Returns the stable GUID, the package-relative path and the kind.
+      getter guid : String, path : String, kind : String
+      # Returns the optional readable logical ID.
+      getter id : String?
+      # Returns the SHA-256 revision of the source file.
+      getter revision : String
+      # Returns the per-asset import settings.
+      getter settings : JSON::Any
+      # Returns the GUIDs of resolved dependencies.
+      getter dependencies : Array(String)
+      # Returns references the dependency hook reported that match no asset.
+      getter unresolved : Array(String)
+      protected property stamp : Tuple(Time, Int64, Time)
+      protected property raw_dependencies : Array(String)
+
+      protected def initialize(@guid, @path, @kind, @id, @revision, @settings, @raw_dependencies, @stamp)
+        @dependencies = [] of String
+        @unresolved = [] of String
+      end
+
+      # Returns the logical ID when present, otherwise the GUID.
+      def reference : String
+        @id || @guid
+      end
+
+      protected def resolve(dependencies : Array(String), unresolved : Array(String)) : Nil
+        @dependencies = dependencies
+        @unresolved = unresolved
+      end
+    end
+
+    # Returns the absolute project asset directory.
+    getter root : String
+    # Returns the derived-artifact cache.
+    getter cache : ArtifactCache
+    @importers = {} of String => Importer
+    @entries = {} of String => Entry
+    @references = {} of String => Set(String)
+
+    # Opens the asset directory *root*. Artifacts default to `<root>/.garnet/artifacts`.
+    def initialize(root : String, *, cache : String? = nil)
+      @root = File.realpath(root)
+      raise AssetError.new("Asset root must be a directory") unless Dir.exists?(@root)
+      @cache = ArtifactCache.new(cache || File.join(@root, ".garnet", "artifacts"))
+    end
+
+    # Registers the importer for its kind. Duplicate kinds raise `ArgumentError`.
+    def register(importer : Importer) : Nil
+      if importer.kind.empty? || @importers.has_key?(importer.kind)
+        raise ArgumentError.new("Invalid or duplicate importer kind #{importer.kind}")
+      end
+      @importers[importer.kind] = importer
+    end
+
+    # Registers each process-wide default importer (see `Importer.register`)
+    # whose kind has no importer yet, and returns the ones it registered.
+    #
+    # `AssetDatabase.new` starts without importers; call this to adopt the
+    # defaults of the format shards the application requires. Register custom
+    # importers first: they keep their kinds, and `#scan` assigns a shared
+    # extension to the importer registered earliest.
+    #
+    # ```
+    # require "garnet-svg"
+    # database = Garnet::Content::AssetDatabase.new("assets")
+    # database.register(MyTextureImporter.new)
+    # database.register_defaults # adds "svg" and any other linked defaults
+    # ```
+    def register_defaults : Array(Importer)
+      added = Importer.defaults.reject { |importer| @importers.has_key?(importer.kind) }
+      added.each { |importer| register(importer) }
+      added
+    end
+
+    # Returns the importer registered for *kind*, or `nil`.
+    def importer?(kind : String) : Importer?
+      @importers[kind]?
+    end
+
+    # Starts tracking the file at package-relative *path* with *kind*.
+    #
+    # Writes its sidecar and returns the new entry. Raises if it is already tracked.
+    def track(path : String, kind : String, *, id : String? = nil, settings : JSON::Any? = nil) : Entry
+      relative = normalize(path)
+      raise AssetError.new("#{relative} is already tracked") if File.exists?(absolute(relative) + SIDECAR)
+      raise AssetError.new("Duplicate asset ID #{id}") if id && entry?(id)
+      write_sidecar(relative, UUID.random.to_s, kind, id, settings || @importers[kind]?.try(&.default_settings) || empty_settings)
+      scan
+      entry?(relative) || raise AssetError.new("Could not track #{relative}")
+    end
+
+    # Rescans the directory and returns what changed since the last scan.
+    #
+    # Unchanged files (same size and modification times as the file and its
+    # sidecar) are not reread. Dependencies are resolved after all files are known.
+    def scan : Array(Change)
+      found = {} of String => Entry
+      changes = [] of Change
+      each_file do |relative|
+        sidecar = absolute(relative) + SIDECAR
+        unless File.exists?(sidecar)
+          importer = importer_for(relative)
+          next unless importer
+          write_sidecar(relative, UUID.random.to_s, importer.kind, nil, importer.default_settings)
+        end
+        entry = load_entry(relative, sidecar, found)
+        found[entry.guid] = entry
+      end
+      @entries.each do |guid, previous|
+        if current = found[guid]?
+          if current.path != previous.path
+            changes << Change.new(:moved, guid, current.reference, current.path, previous.path)
+          elsif current.revision != previous.revision || current.settings != previous.settings ||
+                current.raw_dependencies != previous.raw_dependencies || current.kind != previous.kind ||
+                current.id != previous.id
+            changes << Change.new(:modified, guid, current.reference, current.path)
+          end
+        else
+          changes << Change.new(:removed, guid, previous.reference, previous.path)
+        end
+      end
+      found.each do |guid, entry|
+        changes << Change.new(:added, guid, entry.reference, entry.path) unless @entries.has_key?(guid)
+      end
+      @entries = found
+      resolve_dependencies
+      changes
+    end
+
+    # Lists tracked entries, optionally only those of *kind*, ordered by path.
+    def entries(kind : String? = nil) : Array(Entry)
+      list = @entries.values
+      list = list.select(&.kind.==(kind)) if kind
+      list.sort_by(&.path)
+    end
+
+    # Returns the entry for a GUID, logical ID or package-relative path, or `nil`.
+    def entry?(reference : String) : Entry?
+      @entries[reference]? ||
+        @entries.each_value.find { |entry| entry.id == reference } ||
+        @entries.each_value.find { |entry| entry.path == reference }
+    end
+
+    # Returns the entry for *reference*, raising `AssetError` if it is unknown.
+    def entry(reference : String) : Entry
+      entry?(reference) || raise AssetError.new("Unknown asset #{reference}")
+    end
+
+    # Returns the kind of *reference*, or `nil` if it is unknown.
+    def kind?(reference : String) : String?
+      entry?(reference).try(&.kind)
+    end
+
+    # Lists the references (logical IDs, else GUIDs) of assets of *kind*.
+    def ids(kind : String) : Array(String)
+      entries(kind).map(&.reference)
+    end
+
+    # Opens the current source file of *reference*.
+    def source(reference : String) : FileSource
+      FileSource.new(absolute(entry(reference).path))
+    end
+
+    # Returns the import settings of *reference*.
+    def settings(reference : String) : JSON::Any
+      entry(reference).settings
+    end
+
+    # Replaces the sidecar data of *reference*. Takes effect on the next `#scan`,
+    # which reports the asset as modified.
+    def update(reference : String, *, settings : JSON::Any? = nil, id : String? = nil) : Nil
+      current = entry(reference)
+      if id && (other = entry?(id)) && !other.same?(current)
+        raise AssetError.new("Duplicate asset ID #{id}")
+      end
+      write_sidecar(current.path, current.guid, current.kind, id || current.id, settings || current.settings)
+    end
+
+    # Moves an asset and its sidecar to package-relative *path*, keeping its GUID.
+    def move(reference : String, path : String) : Entry
+      current = entry(reference)
+      target = normalize(path)
+      raise AssetError.new("#{target} already exists") if File.exists?(absolute(target))
+      Dir.mkdir_p(File.dirname(absolute(target)))
+      File.rename(absolute(current.path), absolute(target))
+      File.rename(absolute(current.path) + SIDECAR, absolute(target) + SIDECAR)
+      scan
+      entry(current.guid)
+    end
+
+    # Returns the derived artifact of *reference*, importing it on a cache miss.
+    #
+    # Assets without a registered importer return their source.
+    def import(reference : String) : Source
+      current = entry(reference)
+      source = FileSource.new(absolute(current.path))
+      raise ChangedSource.new("Content changed since the last scan: #{current.path}") unless source.revision == current.revision
+      return source unless importer = @importers[current.kind]?
+      @cache.fetch(@cache.key(current.revision, current.settings, importer)) do |io|
+        importer.import(source, current.settings, io)
+      end
+    end
+
+    # Returns the derived artifact of *reference* as a file in the cache.
+    #
+    # Assets without an importer are copied into the cache unchanged.
+    def artifact(reference : String) : FileSource
+      imported = import(reference)
+      return imported if imported.is_a?(FileSource) && imported.path.starts_with?(@cache.directory)
+      current = entry(reference)
+      @cache.fetch(Content.sha256("copy\0#{current.revision}")) { |io| imported.open { |input| IO.copy(input, io) } }
+    end
+
+    # Returns the cached thumbnail bytes of *reference*, or `nil` when its importer has none.
+    def thumbnail(reference : String) : Bytes?
+      current = entry(reference)
+      return unless importer = @importers[current.kind]?
+      key = Content.sha256("thumbnail\0#{@cache.key(current.revision, current.settings, importer)}")
+      unless @cache.includes?(key)
+        bytes = importer.thumbnail(source(reference), current.settings)
+        return unless bytes
+        @cache.fetch(key) { |io| io.write(bytes) }
+      end
+      @cache.fetch(key) { }.open(&.getb_to_end)
+    end
+
+    # Returns the GUIDs *reference* depends on.
+    def dependencies(reference : String) : Array(String)
+      entry(reference).dependencies
+    end
+
+    # Lists what references *reference*: the references of dependent assets,
+    # followed by owners recorded with `#record_references`.
+    def dependents(reference : String) : Array(String)
+      guid = entry(reference).guid
+      result = entries.select(&.dependencies.includes?(guid)).map(&.reference)
+      @references.each do |owner, targets|
+        result << owner if targets.includes?(guid) && !result.includes?(owner)
+      end
+      result
+    end
+
+    # Records the assets referenced by an *owner* outside the database, such as
+    # an open scene document, for `#dependents`. Unknown references are ignored.
+    # Pass an empty list to forget the owner.
+    def record_references(owner : String, references : Enumerable(String)) : Nil
+      guids = references.compact_map { |reference| entry?(reference).try(&.guid) }.to_set
+      if guids.empty?
+        @references.delete(owner)
+      else
+        @references[owner] = guids
+      end
+    end
+
+    # Returns a manifest of the tracked sources keyed by `Entry#reference`.
+    #
+    # With *artifacts*, paths point into `cache.directory` and every asset is
+    # imported first; load that manifest relative to the cache directory.
+    def manifest(*, artifacts = false) : Manifest
+      by_guid = @entries
+      Manifest.new(entries.map do |entry|
+        dependencies = entry.dependencies.compact_map { |guid| by_guid[guid]?.try(&.reference) }
+        if artifacts
+          artifact = artifact(entry.guid)
+          relative = Path.new(artifact.path).relative_to(@cache.directory).to_posix.to_s
+          Asset.new(entry.reference, relative, dependencies, artifact.revision, kind: entry.kind, guid: entry.guid)
+        else
+          Asset.new(entry.reference, entry.path, dependencies, entry.revision, kind: entry.kind, guid: entry.guid)
+        end
+      end)
+    end
+
+    private def load_entry(relative : String, sidecar : String, found : Hash(String, Entry)) : Entry
+      data = begin
+        JSON.parse(File.read(sidecar))
+      rescue ex : JSON::ParseException
+        raise AssetError.new("Invalid sidecar #{relative}#{SIDECAR}: #{ex.message}")
+      end
+      guid = data["guid"]?.try(&.as_s?) || raise AssetError.new("Sidecar #{relative}#{SIDECAR} requires a guid")
+      kind = data["kind"]?.try(&.as_s?) || raise AssetError.new("Sidecar #{relative}#{SIDECAR} requires a kind")
+      id = data["id"]?.try(&.as_s?)
+      settings = data["settings"]? || empty_settings
+      if found.has_key?(guid)
+        guid = UUID.random.to_s
+        write_sidecar(relative, guid, kind, nil, settings)
+        id = nil
+      end
+      file = File.info(absolute(relative))
+      stamp = {file.modification_time, file.size, File.info(sidecar).modification_time}
+      previous = @entries[guid]?
+      if previous && previous.stamp == stamp && previous.path == relative
+        return previous
+      end
+      source = FileSource.new(absolute(relative))
+      raw = @importers[kind]?.try(&.dependencies(source, settings)) || [] of String
+      Entry.new(guid, relative, kind, id, source.revision, settings, raw, stamp)
+    end
+
+    private def resolve_dependencies : Nil
+      @entries.each_value do |entry|
+        resolved = [] of String
+        missing = [] of String
+        entry.raw_dependencies.each do |reference|
+          target = entry?(reference) || entry?(normalize_from(entry.path, reference))
+          if target && target.guid != entry.guid
+            resolved << target.guid unless resolved.includes?(target.guid)
+          else
+            missing << reference
+          end
+        end
+        entry.resolve(resolved, missing)
+      end
+    end
+
+    private def normalize_from(path : String, reference : String) : String
+      Path.posix(File.dirname(path)).join(reference).normalize.to_s
+    rescue
+      reference
+    end
+
+    private def write_sidecar(relative : String, guid : String, kind : String, id : String?, settings : JSON::Any) : Nil
+      data = {"guid" => JSON::Any.new(guid), "kind" => JSON::Any.new(kind)}
+      data["id"] = JSON::Any.new(id) if id
+      data["settings"] = settings
+      path = absolute(relative) + SIDECAR
+      temp = File.tempfile(".sidecar-", dir: File.dirname(path))
+      begin
+        temp.puts(JSON::Any.new(data).to_pretty_json)
+        temp.close
+        File.rename(temp.path, path)
+      ensure
+        temp.close unless temp.closed?
+        File.delete?(temp.path)
+      end
+    end
+
+    private def each_file(& : String ->) : Nil
+      pending = [""]
+      until pending.empty?
+        directory = pending.pop
+        Dir.children(directory.empty? ? @root : absolute(directory)).sort.each do |name|
+          next if name.starts_with?('.')
+          relative = directory.empty? ? name : "#{directory}/#{name}"
+          path = absolute(relative)
+          if Dir.exists?(path)
+            pending << relative
+          elsif !name.ends_with?(SIDECAR)
+            yield relative
+          end
+        end
+      end
+    end
+
+    private def importer_for(path : String) : Importer?
+      extension = File.extname(path).downcase
+      return if extension.empty?
+      @importers.each_value.find(&.extensions.includes?(extension))
+    end
+
+    private def normalize(path : String) : String
+      relative = Path.posix(path).normalize.to_s
+      if relative.starts_with?('/') || relative == "." || relative.starts_with?("../") || relative == ".."
+        raise AssetError.new("Asset path must be relative to the database root: #{path}")
+      end
+      relative
+    end
+
+    private def absolute(relative : String) : String
+      File.join(@root, relative)
+    end
+
+    private def empty_settings : JSON::Any
+      JSON::Any.new({} of String => JSON::Any)
+    end
+  end
+end

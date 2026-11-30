@@ -1,0 +1,9 @@
+name: garnet-content
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Reopenable revision-bound byte sources using Crystal IO
+
+dependencies:
+  garnet-jobs:
+    path: ../jobs

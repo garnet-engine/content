@@ -1,0 +1,225 @@
+require "json"
+
+module Garnet::Content
+  # Turns one source file of a kind into a derived artifact for an `AssetDatabase`.
+  #
+  # Register one importer per kind with `AssetDatabase#register`. An importer
+  # is identified by `#kind` and `#version`; bump the version whenever its
+  # output changes so cached artifacts are rebuilt. Import settings come from
+  # the asset's sidecar (see `AssetDatabase`), starting from `#default_settings`.
+  #
+  # Override hooks as needed:
+  # * `#import` writes the artifact. The default copies the source bytes.
+  # * `#dependencies` extracts references (asset IDs, GUIDs or paths relative
+  #   to the asset) from the source.
+  # * `#thumbnail` returns preview bytes for tools.
+  abstract class Importer
+    # Returns the asset kind this importer handles.
+    abstract def kind : String
+
+    # Returns the lowercase file extensions (including the dot) that default to this kind.
+    def extensions : Array(String)
+      [] of String
+    end
+
+    # Returns the output version. Changing it invalidates cached artifacts.
+    def version : Int32
+      1
+    end
+
+    # Returns the settings written to a new sidecar.
+    def default_settings : JSON::Any
+      JSON::Any.new({} of String => JSON::Any)
+    end
+
+    # Writes the derived artifact for *source* to *output*.
+    def import(source : Source, settings : JSON::Any, output : IO) : Nil
+      source.open { |io| IO.copy(io, output) }
+    end
+
+    # Returns the references *source* depends on.
+    def dependencies(source : Source, settings : JSON::Any) : Array(String)
+      [] of String
+    end
+
+    # Returns thumbnail bytes for *source*, or `nil` when the kind has none.
+    def thumbnail(source : Source, settings : JSON::Any) : Bytes?
+      nil
+    end
+
+    # Registers *importer* as the process-wide default for its kind and returns it.
+    #
+    # Format shards call this when required, so an application gets an
+    # importer for each format it links. Defaults are never used implicitly:
+    # an `AssetDatabase` adopts them only through `AssetDatabase#register_defaults`.
+    # A later registration for the same kind replaces the earlier one, which
+    # lets an application override a shard's default before adopting them.
+    #
+    # ```
+    # Garnet::Content::Importer.register(
+    #   Garnet::Content::Importer.loader("svg", [".svg"], Garnet::SVG::Document))
+    # ```
+    def self.register(importer : Importer) : Importer
+      raise ArgumentError.new("Default importers require a kind") if importer.kind.empty?
+      DefaultImporters.lock.synchronize { DefaultImporters.table[importer.kind] = importer }
+      importer
+    end
+
+    # Removes and returns the process-wide default for *kind*, or `nil` if there is none.
+    def self.unregister(kind : String) : Importer?
+      DefaultImporters.lock.synchronize { DefaultImporters.table.delete(kind) }
+    end
+
+    # Returns the process-wide default importers in registration order.
+    def self.defaults : Array(Importer)
+      DefaultImporters.lock.synchronize { DefaultImporters.table.values }
+    end
+
+    # Returns the process-wide default importer for *kind*, or `nil`.
+    def self.default?(kind : String) : Importer?
+      DefaultImporters.lock.synchronize { DefaultImporters.table[kind]? }
+    end
+
+    # Wraps a loader type with a `load(source : Content::Source)` class method.
+    #
+    # ```
+    # textures = Garnet::Content::Importer.loader("texture", [".png"], Texture)
+    # ```
+    def self.loader(kind : String, extensions : Array(String), loader : L.class, *, version : Int32 = 1) forall L
+      LoaderImporter(typeof(L.load(MemorySource.new(Bytes.empty)))).new(kind, extensions, version: version) do |source, _settings|
+        L.load(source)
+      end
+    end
+  end
+
+  # Holds `Importer.defaults`. Class variables are per subclass in Crystal, so
+  # the table lives outside the `Importer` hierarchy.
+  private class DefaultImporters
+    class_getter lock = Mutex.new
+    class_getter table = {} of String => Importer
+  end
+
+  # Adapts any loader to the `Importer` interface.
+  #
+  # The loader validates the source during import and decodes artifacts at
+  # runtime. Use the class overload for format shards that follow the
+  # `X.load(source : Content::Source)` convention:
+  #
+  # ```
+  # textures = Garnet::Content::Importer.loader("texture", [".png"], Texture)
+  # database.register(textures)
+  # texture = textures.load(database.import("ui/button")) # => Texture
+  # ```
+  #
+  # Pass a block for loaders with other signatures or that consume settings.
+  class LoaderImporter(T) < Importer
+    getter kind : String
+    getter extensions : Array(String)
+    getter version : Int32
+    getter default_settings : JSON::Any
+    @load : Proc(Source, JSON::Any, T)
+    @dependencies : Proc(Source, JSON::Any, Array(String))?
+    @thumbnail : Proc(Source, JSON::Any, Bytes?)?
+
+    # Wraps a block that decodes a source with its import settings.
+    def initialize(@kind : String, @extensions : Array(String) = [] of String, *, @version : Int32 = 1,
+                   @default_settings : JSON::Any = JSON::Any.new({} of String => JSON::Any),
+                   @dependencies : Proc(Source, JSON::Any, Array(String))? = nil,
+                   @thumbnail : Proc(Source, JSON::Any, Bytes?)? = nil,
+                   &@load : Source, JSON::Any -> T)
+    end
+
+    # Validates *source* with the loader, then copies it as the artifact.
+    def import(source : Source, settings : JSON::Any, output : IO) : Nil
+      @load.call(source, settings)
+      super
+    end
+
+    # Decodes an artifact (or source) with the wrapped loader.
+    def load(source : Source, settings : JSON::Any = default_settings) : T
+      @load.call(source, settings)
+    end
+
+    def dependencies(source : Source, settings : JSON::Any) : Array(String)
+      @dependencies.try(&.call(source, settings)) || [] of String
+    end
+
+    def thumbnail(source : Source, settings : JSON::Any) : Bytes?
+      @thumbnail.try(&.call(source, settings))
+    end
+  end
+
+  # Stores derived artifacts keyed by source revision, settings and importer version.
+  #
+  # Each key is the SHA-256 of the importer kind and version, the source's
+  # SHA-256 revision and the canonical settings JSON. Artifacts are written
+  # to a temporary file and renamed into place, so readers never observe a
+  # partial artifact. A key's artifact never changes once written.
+  class ArtifactCache
+    # Returns the absolute cache directory.
+    getter directory : String
+
+    def initialize(directory : String)
+      @directory = File.expand_path(directory)
+    end
+
+    # Returns the cache key for *revision* imported by *importer* with *settings*.
+    def key(revision : String, settings : JSON::Any, importer : Importer) : String
+      Content.sha256("#{importer.kind}\0#{importer.version}\0#{revision}\0#{ArtifactCache.canonical(settings)}")
+    end
+
+    # Returns the cache-relative path of *key*.
+    def relative_path(key : String) : String
+      "#{key[0, 2]}/#{key}"
+    end
+
+    # Reports whether the artifact for *key* exists.
+    def includes?(key : String) : Bool
+      File.exists?(File.join(@directory, relative_path(key)))
+    end
+
+    # Returns the artifact for *key*, writing it with the block when absent.
+    def fetch(key : String, & : IO ->) : FileSource
+      path = File.join(@directory, relative_path(key))
+      unless File.exists?(path)
+        Dir.mkdir_p(File.dirname(path))
+        temp = File.tempfile(".artifact-", dir: File.dirname(path))
+        begin
+          yield temp
+          temp.close
+          File.rename(temp.path, path)
+        ensure
+          temp.close unless temp.closed?
+          File.delete?(temp.path)
+        end
+      end
+      FileSource.new(path)
+    end
+
+    # Deletes artifacts whose keys are not in *keep*.
+    def prune(keep : Enumerable(String)) : Nil
+      wanted = keep.to_set
+      return unless Dir.exists?(@directory)
+      Dir.glob(File.join(@directory, "*", "*")).each do |path|
+        File.delete?(path) unless wanted.includes?(File.basename(path))
+      end
+    end
+
+    # Serializes *value* with object keys sorted, for stable hashing.
+    def self.canonical(value : JSON::Any) : String
+      JSON.build { |json| canonical(value, json) }
+    end
+
+    private def self.canonical(value : JSON::Any, json : JSON::Builder) : Nil
+      if hash = value.as_h?
+        json.object do
+          hash.keys.sort!.each { |key| json.field(key) { canonical(hash[key], json) } }
+        end
+      elsif array = value.as_a?
+        json.array { array.each { |item| canonical(item, json) } }
+      else
+        value.to_json(json)
+      end
+    end
+  end
+end

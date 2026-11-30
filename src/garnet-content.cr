@@ -1,0 +1,233 @@
+{% if flag?(:ios) %}
+  lib LibGarnetCommonCrypto
+    struct SHA256Context
+      count : UInt32[2]
+      hash : UInt32[8]
+      buffer : UInt32[16]
+    end
+
+    fun sha256_init = CC_SHA256_Init(context : SHA256Context*) : LibC::Int
+    fun sha256_update = CC_SHA256_Update(context : SHA256Context*, bytes : UInt8*, size : UInt32) : LibC::Int
+    fun sha256_final = CC_SHA256_Final(output : UInt8*, context : SHA256Context*) : LibC::Int
+  end
+{% elsif flag?(:wasm32) %}
+  # Stdlib digests need OpenSSL, which the web build does not link.
+  require "./garnet-content/sha256"
+{% else %}
+  require "digest/sha256"
+{% end %}
+
+{% if flag?(:wasm32) %}
+  lib LibGC
+    fun malloc_atomic_ignore_off_page = GC_malloc_atomic_ignore_off_page(size : SizeT) : Void*
+  end
+{% end %}
+
+# Base class for every error raised by Garnet shards.
+#
+# Each shard raises its own `Error` subclass (for example
+# `Garnet::Physics::Error`), so `rescue Garnet::Error` catches any engine
+# failure. `ArgumentError` stays reserved for invalid arguments. Shards that
+# do not depend on one another each reopen this class with this same
+# declaration, so whichever loads first defines it.
+class Garnet::Error < Exception
+end
+
+module Garnet::Content
+  # Base class for errors raised by `garnet-content`.
+  #
+  # Failures of the byte-level `IO` implementations (seeking, writing to a
+  # read-only reader) still raise `IO::Error`.
+  class Error < Garnet::Error
+  end
+
+  # Raised when a loader, resident set or lease is used after `#close`.
+  class ClosedError < Error
+  end
+
+  # Reports that a source no longer matches its recorded revision.
+  class ChangedSource < Error
+  end
+
+  # Returns the lowercase hexadecimal SHA-256 digest of the rest of *io*.
+  def self.sha256(io : IO) : String
+    {% if flag?(:ios) %}
+      digest = uninitialized LibGarnetCommonCrypto::SHA256Context
+      raise IO::Error.new("Could not initialize SHA-256") unless LibGarnetCommonCrypto.sha256_init(pointerof(digest)) == 1
+    {% elsif flag?(:wasm32) %}
+      digest = SHA256.new
+    {% else %}
+      digest = Digest::SHA256.new
+    {% end %}
+    buffer = Bytes.new(64 * 1024)
+    while (count = io.read(buffer)) > 0
+      {% if flag?(:ios) %}
+        unless LibGarnetCommonCrypto.sha256_update(pointerof(digest), buffer.to_unsafe, count.to_u32) == 1
+          raise IO::Error.new("Could not update SHA-256")
+        end
+      {% else %}
+        digest.update(buffer[0, count])
+      {% end %}
+    end
+    {% if flag?(:ios) %}
+      digest_bytes = Bytes.new(32)
+      unless LibGarnetCommonCrypto.sha256_final(digest_bytes.to_unsafe, pointerof(digest)) == 1
+        raise IO::Error.new("Could not finalize SHA-256")
+      end
+      digest_bytes.hexstring
+    {% else %}
+      digest.final.hexstring
+    {% end %}
+  end
+
+  # Returns the SHA-256 digest of *text*.
+  def self.sha256(text : String) : String
+    sha256(IO::Memory.new(text))
+  end
+
+  # Each open returns a separately owned cursor at offset zero. Implementations
+  # must reproduce one revision, or fail; callers close returned readers.
+  abstract class Source
+    # Opens a new reader at byte zero. The caller owns and closes the reader.
+    abstract def open : IO
+
+    # Yields a fresh reader and closes it when the block exits.
+    #
+    # ```
+    # source = Garnet::Content::MemorySource.new("hello".to_slice)
+    # source.open { |io| io.gets_to_end } # => "hello"
+    # ```
+    def open(&)
+      # `.as(IO)` keeps the block variable virtual. Without it, Crystal 1.19
+      # crashes in codegen ("trying to downcast IO+ <- MemorySource::Reader")
+      # when building for wasm32 with the Boehm GC.
+      io = open.as(IO)
+      begin
+        yield io
+      ensure
+        io.close
+      end
+    end
+  end
+
+  # Copies the supplied bytes and serves independent read-only cursors.
+  class MemorySource < Source
+    @bytes : Bytes
+
+    def initialize(bytes : Bytes)
+      @bytes = MemorySource.retained_copy(bytes)
+    end
+
+    # On wasm32 ordinary numbers in scanned objects are plausible heap
+    # addresses, and one landing anywhere inside a multi-megabyte image or mesh
+    # buffer kept it alive. A source always holds its buffer's base pointer and
+    # no slice into it escapes, so the copy only honours pointers into its
+    # first block there.
+    protected def self.retained_copy(bytes : Bytes) : Bytes
+      {% if flag?(:wasm32) %}
+        copy = LibGC.malloc_atomic_ignore_off_page(LibC::SizeT.new(bytes.size)).as(UInt8*)
+        copy.copy_from(bytes.to_unsafe, bytes.size)
+        Bytes.new(copy, bytes.size)
+      {% else %}
+        bytes.dup
+      {% end %}
+    end
+
+    def open : IO
+      Reader.new(@bytes)
+    end
+
+    # No backing slice escapes, even by downcasting the returned reader.
+    private class Reader < IO
+      @position = 0
+      @closed = false
+
+      def initialize(@bytes : Bytes)
+      end
+
+      def read(slice : Bytes) : Int32
+        check
+        count = {slice.size, @bytes.size - @position}.min
+        slice[0, count].copy_from(@bytes[@position, count])
+        @position += count
+        count
+      end
+
+      def write(slice : Bytes) : Nil
+        raise IO::Error.new("Content reader is read-only")
+      end
+
+      def pos : Int64
+        check
+        @position.to_i64
+      end
+
+      def seek(offset, whence : IO::Seek = IO::Seek::Set)
+        check
+        base = case whence
+               when .set?     then 0_i64
+               when .current? then @position.to_i64
+               when .end?     then @bytes.size.to_i64
+               else                raise IO::Error.new("Invalid seek origin")
+               end
+        position = base + offset
+        raise IO::Error.new("Seek outside content") unless 0 <= position <= @bytes.size
+        @position = position.to_i32
+        self
+      end
+
+      def rewind
+        seek(0)
+      end
+
+      def close
+        @closed = true
+      end
+
+      def closed? : Bool
+        @closed
+      end
+
+      private def check
+        raise IO::Error.new("Content reader is closed") if @closed
+      end
+    end
+  end
+
+  # Records a SHA-256 digest of the file at construction.
+  #
+  # Each open verifies the file contents against the saved digest and raises
+  # `ChangedSource` if they differ. Reading the file requires filesystem access.
+  class FileSource < Source
+    getter path : String
+    getter revision : String
+
+    def initialize(path : String)
+      @path = File.expand_path(path)
+      @revision = File.open(@path, "rb") { |io| checksum(io) }
+    end
+
+    def open : IO
+      io = File.open(path, "rb")
+      begin
+        raise ChangedSource.new("Content changed: #{path}") unless checksum(io) == revision
+        io.rewind
+        io
+      rescue error
+        io.close
+        raise error
+      end
+    end
+
+    private def checksum(io : IO) : String
+      Content.sha256(io)
+    end
+  end
+end
+
+require "./garnet-content/manifest"
+require "./garnet-content/loader"
+require "./garnet-content/resident_set"
+require "./garnet-content/importer"
+require "./garnet-content/asset_database"
+require "./garnet-content/watcher"
