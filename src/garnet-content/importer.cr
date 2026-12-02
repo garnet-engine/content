@@ -1,6 +1,52 @@
 require "json"
 
 module Garnet::Content
+  # One import setting an importer accepts, described so tools can edit it:
+  # a `:boolean`, `:number`, `:integer`, `:string` or `:choice` (one of
+  # *options*), with its default, an optional label and a range for numbers.
+  #
+  # ```
+  # SettingField.new("mipmaps", :boolean, JSON::Any.new(false), label: "Mipmaps")
+  # SettingField.new("filter", :choice, JSON::Any.new("linear"), options: ["nearest", "linear"])
+  # ```
+  struct SettingField
+    KINDS = {:boolean, :number, :integer, :string, :choice}
+
+    getter key : String, kind : Symbol, default : JSON::Any, label : String?
+    getter minimum : Float64?, maximum : Float64?, options : Array(String)?
+
+    def initialize(@key : String, @kind : Symbol, @default : JSON::Any, @label : String? = nil,
+                   @minimum : Float64? = nil, @maximum : Float64? = nil, @options : Array(String)? = nil)
+      raise ArgumentError.new("Unknown setting kind #{kind}") unless KINDS.includes?(kind)
+      raise ArgumentError.new("Choice setting #{key} needs options") if kind == :choice && options.try(&.empty?) != false
+      check(default)
+    end
+
+    # *value* when it suits this field; raises `ArgumentError` otherwise.
+    def check(value : JSON::Any) : JSON::Any
+      case kind
+      when :boolean
+        raise ArgumentError.new("Setting #{key} must be true or false") if value.as_bool?.nil?
+      when :number, :integer
+        check_number(value)
+      when :string
+        raise ArgumentError.new("Setting #{key} must be text") unless value.as_s?
+      else
+        text = value.as_s? || raise ArgumentError.new("Setting #{key} must be text")
+        choices = options || [] of String
+        raise ArgumentError.new("Setting #{key} must be one of #{choices.join(", ")}") unless choices.includes?(text)
+      end
+      value
+    end
+
+    private def check_number(value : JSON::Any) : Nil
+      number = value.as_f? || value.as_i64?.try(&.to_f) || raise ArgumentError.new("Setting #{key} must be a number")
+      raise ArgumentError.new("Setting #{key} must be a whole number") if kind == :integer && number != number.round
+      minimum.try { |low| raise ArgumentError.new("Setting #{key} must be at least #{low}") if number < low }
+      maximum.try { |high| raise ArgumentError.new("Setting #{key} must be at most #{high}") if number > high }
+    end
+  end
+
   # Turns one source file of a kind into a derived artifact for an `AssetDatabase`.
   #
   # Register one importer per kind with `AssetDatabase#register`. An importer
@@ -27,9 +73,27 @@ module Garnet::Content
       1
     end
 
-    # Returns the settings written to a new sidecar.
+    # The import settings this importer reads, for tools to edit; none by
+    # default.
+    def settings_fields : Array(SettingField)
+      [] of SettingField
+    end
+
+    # Returns the settings written to a new sidecar: each field's default.
     def default_settings : JSON::Any
-      JSON::Any.new({} of String => JSON::Any)
+      JSON::Any.new(settings_fields.to_h { |field| {field.key, field.default} })
+    end
+
+    # *settings* with every field present and checked: missing fields take
+    # their defaults; an unknown key or a bad value raises `ArgumentError`.
+    # An importer without fields accepts any object.
+    def validate_settings(settings : JSON::Any) : JSON::Any
+      values = settings.as_h? || raise ArgumentError.new("Import settings must be a JSON object")
+      fields = settings_fields
+      return settings if fields.empty?
+      unknown = values.keys - fields.map(&.key)
+      raise ArgumentError.new("Unknown import setting #{unknown.first} for #{kind}") unless unknown.empty?
+      JSON::Any.new(fields.to_h { |field| {field.key, field.check(values[field.key]? || field.default)} })
     end
 
     # Writes the derived artifact for *source* to *output*.
@@ -116,17 +180,25 @@ module Garnet::Content
     getter kind : String
     getter extensions : Array(String)
     getter version : Int32
-    getter default_settings : JSON::Any
+    getter settings_fields : Array(SettingField)
+    @default_settings : JSON::Any?
     @load : Proc(Source, JSON::Any, T)
     @dependencies : Proc(Source, JSON::Any, Array(String))?
     @thumbnail : Proc(Source, JSON::Any, Bytes?)?
 
     # Wraps a block that decodes a source with its import settings.
+    # *settings_fields* describe those settings; *default_settings*
+    # overrides the defaults they give.
     def initialize(@kind : String, @extensions : Array(String) = [] of String, *, @version : Int32 = 1,
-                   @default_settings : JSON::Any = JSON::Any.new({} of String => JSON::Any),
+                   @default_settings : JSON::Any? = nil,
+                   @settings_fields : Array(SettingField) = [] of SettingField,
                    @dependencies : Proc(Source, JSON::Any, Array(String))? = nil,
                    @thumbnail : Proc(Source, JSON::Any, Bytes?)? = nil,
                    &@load : Source, JSON::Any -> T)
+    end
+
+    def default_settings : JSON::Any
+      @default_settings || super
     end
 
     # Validates *source* with the loader, then copies it as the artifact.
@@ -194,6 +266,11 @@ module Garnet::Content
         end
       end
       FileSource.new(path)
+    end
+
+    # Deletes the artifact for *key*, if any.
+    def delete(key : String) : Nil
+      File.delete?(File.join(@directory, relative_path(key)))
     end
 
     # Deletes artifacts whose keys are not in *keep*.

@@ -31,9 +31,9 @@ module Garnet::Content
   # database = Garnet::Content::AssetDatabase.new("assets")
   # database.register(MyTextureImporter.new)
   # database.scan
-  # database.kind?("ui/button")           # => "texture"
-  # database.import("ui/button")          # => cached derived artifact
-  # database.dependents("ui/button")      # => assets that reference it
+  # database.kind?("ui/button")      # => "texture"
+  # database.import("ui/button")     # => cached derived artifact
+  # database.dependents("ui/button") # => assets that reference it
   # loader = Garnet::Content::Loader.new(database.manifest, database.root)
   # ```
   class AssetDatabase
@@ -228,6 +228,13 @@ module Garnet::Content
       if id && (other = entry?(id)) && !other.same?(current)
         raise AssetError.new("Duplicate asset ID #{id}")
       end
+      if settings && (importer = @importers[current.kind]?)
+        begin
+          settings = importer.validate_settings(settings)
+        rescue error : ArgumentError
+          raise AssetError.new("#{current.path}: #{error.message}")
+        end
+      end
       write_sidecar(current.path, current.guid, current.kind, id || current.id, settings || current.settings)
     end
 
@@ -254,6 +261,17 @@ module Garnet::Content
       @cache.fetch(@cache.key(current.revision, current.settings, importer)) do |io|
         importer.import(source, current.settings, io)
       end
+    end
+
+    # Imports *reference* again even when its artifact is cached, replacing
+    # that artifact, and returns it. Use it after an importer's behavior
+    # changed without a version bump, or to check an import by hand.
+    def reimport(reference : String) : Source
+      current = entry(reference)
+      importer = @importers[current.kind]? || return import(reference)
+      key = @cache.key(current.revision, current.settings, importer)
+      @cache.delete(key)
+      import(reference)
     end
 
     # Returns the derived artifact of *reference* as a file in the cache.
@@ -404,6 +422,11 @@ module Garnet::Content
           end
         end
       end
+    end
+
+    # The importer that claims *path* by its extension, or nil.
+    def importer_for?(path : String) : Importer?
+      importer_for(path)
     end
 
     private def importer_for(path : String) : Importer?
