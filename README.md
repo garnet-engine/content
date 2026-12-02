@@ -156,6 +156,21 @@ wraps any type with a `Type.load(source : Content::Source)` class method,
 validating each import with the loader; `LoaderImporter(T).new(kind) { |source, settings| ... }`
 wraps a block. `importer.load(database.import(id))` decodes the artifact.
 
+#### Import settings
+
+An importer describes the settings it reads with `settings_fields`, an
+array of `SettingField` (a `:boolean`, `:number`, `:integer`, `:string` or
+`:choice` with its default, label, range or options); tools such as the
+editor's inspector edit them from that description. New sidecars start with
+each field's default. `database.update(id, settings:)` checks them with
+`importer.validate_settings` (filling missing fields and rejecting unknown
+keys or bad values with `AssetError`), and the next `scan` reports the asset
+modified; its next `import` misses the cache and imports it again.
+`database.reimport(id)` imports again even when the artifact is cached.
+`LoaderImporter.new(kind, extensions, settings_fields: [...])` passes the
+settings to its block; loader importers keep the source bytes as the
+artifact and apply settings when the asset loads.
+
 #### Default importers
 
 Format shards register a process-wide default importer when required, using
@@ -169,12 +184,12 @@ to the earliest registered importer.
 
 | Shard | Kind | Extensions | Loader |
 | --- | --- | --- | --- |
-| `garnet-graphics-stb` | `texture` | `.png .jpg .jpeg .bmp .tga .gif .psd .pnm .ppm .pgm` | `Graphics::Texture.load(source)` |
+| `garnet-graphics-stb` | `texture` | `.png .jpg .jpeg .bmp .tga .gif .psd .pnm .ppm .pgm` | `Graphics::Texture.load(source, mipmaps:)` from the `mipmaps` setting; thumbnails |
 | `garnet-audio` | `sound` | `.wav .flac .mp3` | `Audio::Sound.load(source)` |
 | `garnet-text-harfbuzz` | `font` | `.ttf .otf .ttc .otc` | `Text::HarfBuzzFont.load(source)` |
 | `garnet-svg` | `svg` | `.svg` | `SVG::Document.load(source)` |
 | `garnet-lottie` | `lottie` | none (use `track`) | `Lottie::Document.load(source)` |
-| `garnet-model-gltf` | `model` | `.glb` | `GLTF.load(source)` |
+| `garnet-model-gltf` | `model` | `.glb` | `GLTF.load(source)` with external images beside the file; CPU-rendered thumbnails |
 
 ```crystal
 require "garnet-svg"
