@@ -251,6 +251,9 @@ module Garnet::Content
         end
       end
       write_sidecar(current.path, current.guid, current.kind, id || current.id, settings || current.settings)
+      # The rewrite may land within the file system's timestamp resolution
+      # of the last scan; forget the stamp so the next scan rereads it.
+      current.stamp = {Time::UNIX_EPOCH, -1_i64, Time::UNIX_EPOCH}
     end
 
     # Moves an asset and its sidecar to package-relative *path*, keeping its GUID.
