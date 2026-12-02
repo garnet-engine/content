@@ -88,12 +88,20 @@ module Garnet::Content
     getter root : String
     # Returns the derived-artifact cache.
     getter cache : ArtifactCache
+    # The platforms imports target, in override order: each one's
+    # `"platforms"` settings overrides apply to imports (see
+    # `Importer.resolve_settings`). Empty by default, so imports use the
+    # base settings. A build sets them from its target, such as
+    # `["desktop", "metal"]` or `["ios", "metal"]`.
+    property platforms : Array(String) = [] of String
     @importers = {} of String => Importer
     @entries = {} of String => Entry
     @references = {} of String => Set(String)
 
     # Opens the asset directory *root*. Artifacts default to `<root>/.garnet/artifacts`.
-    def initialize(root : String, *, cache : String? = nil)
+    # *platforms* sets `#platforms`.
+    def initialize(root : String, *, cache : String? = nil, platforms : Enumerable(String) = [] of String)
+      @platforms = platforms.to_a
       @root = File.realpath(root)
       raise AssetError.new("Asset root must be a directory") unless Dir.exists?(@root)
       @cache = ArtifactCache.new(cache || File.join(@root, ".garnet", "artifacts"))
@@ -216,9 +224,16 @@ module Garnet::Content
       FileSource.new(absolute(entry(reference).path))
     end
 
-    # Returns the import settings of *reference*.
+    # Returns the import settings of *reference*, as its sidecar stores them
+    # (including any per-platform overrides).
     def settings(reference : String) : JSON::Any
       entry(reference).settings
+    end
+
+    # Returns the settings *reference* imports with: its sidecar settings
+    # with the overrides for `#platforms` applied.
+    def effective_settings(reference : String) : JSON::Any
+      Importer.resolve_settings(entry(reference).settings, @platforms)
     end
 
     # Replaces the sidecar data of *reference*. Takes effect on the next `#scan`,
@@ -258,8 +273,9 @@ module Garnet::Content
       source = FileSource.new(absolute(current.path))
       raise ChangedSource.new("Content changed since the last scan: #{current.path}") unless source.revision == current.revision
       return source unless importer = @importers[current.kind]?
-      @cache.fetch(@cache.key(current.revision, current.settings, importer)) do |io|
-        importer.import(source, current.settings, io)
+      settings = Importer.resolve_settings(current.settings, @platforms)
+      @cache.fetch(@cache.key(current.revision, settings, importer)) do |io|
+        importer.import(source, settings, io)
       end
     end
 
@@ -269,7 +285,7 @@ module Garnet::Content
     def reimport(reference : String) : Source
       current = entry(reference)
       importer = @importers[current.kind]? || return import(reference)
-      key = @cache.key(current.revision, current.settings, importer)
+      key = @cache.key(current.revision, Importer.resolve_settings(current.settings, @platforms), importer)
       @cache.delete(key)
       import(reference)
     end
@@ -288,9 +304,10 @@ module Garnet::Content
     def thumbnail(reference : String) : Bytes?
       current = entry(reference)
       return unless importer = @importers[current.kind]?
-      key = Content.sha256("thumbnail\0#{@cache.key(current.revision, current.settings, importer)}")
+      settings = Importer.resolve_settings(current.settings, @platforms)
+      key = Content.sha256("thumbnail\0#{@cache.key(current.revision, settings, importer)}")
       unless @cache.includes?(key)
-        bytes = importer.thumbnail(source(reference), current.settings)
+        bytes = importer.thumbnail(source(reference), settings)
         return unless bytes
         @cache.fetch(key) { |io| io.write(bytes) }
       end
@@ -341,6 +358,51 @@ module Garnet::Content
           Asset.new(entry.reference, entry.path, dependencies, entry.revision, kind: entry.kind, guid: entry.guid)
         end
       end)
+    end
+
+    # Writes the artifact of every tracked asset to *destination*, each at
+    # its package-relative path, and returns their manifest (paths relative
+    # to *destination*, with SHA-256 digests).
+    #
+    # This is what a build ships: imported artifacts (compressed textures,
+    # for example) under the names code and documents already use, without
+    # sidecars, untracked files or the artifact cache. Imports use
+    # `#platforms`; set them for the build's target first. Assets without an
+    # importer are copied unchanged. Raises `AssetError` if *destination*
+    # lies inside `#root`, where the next scan would track the staged files.
+    #
+    # ```
+    # database = Garnet::Content::AssetDatabase.new("assets", platforms: ["desktop", "metal"])
+    # database.register_defaults
+    # database.scan
+    # manifest = database.stage("build/Resources/assets")
+    # ```
+    def stage(destination : String) : Manifest
+      target = real_destination(destination)
+      if target == @root || target.starts_with?(@root + File::SEPARATOR)
+        raise AssetError.new("Cannot stage assets inside the asset root #{@root}")
+      end
+      by_guid = @entries
+      Manifest.new(entries.map do |entry|
+        path = File.join(target, entry.path)
+        Dir.mkdir_p(File.dirname(path))
+        artifact = import(entry.guid)
+        File.open(path, "wb") { |output| artifact.open { |input| IO.copy(input, output) } }
+        dependencies = entry.dependencies.compact_map { |guid| by_guid[guid]?.try(&.reference) }
+        Asset.new(entry.reference, entry.path, dependencies, FileSource.new(path).revision, kind: entry.kind, guid: entry.guid)
+      end)
+    end
+
+    # *path* expanded, with its deepest existing ancestor's symlinks resolved,
+    # so it compares with the real `#root`.
+    private def real_destination(path : String) : String
+      existing = File.expand_path(path)
+      missing = [] of String
+      until File.exists?(existing) || File.dirname(existing) == existing
+        missing.unshift(File.basename(existing))
+        existing = File.dirname(existing)
+      end
+      File.join([File.realpath(existing)] + missing)
     end
 
     private def load_entry(relative : String, sidecar : String, found : Hash(String, Entry)) : Entry

@@ -87,4 +87,102 @@ describe "import settings" do
       end
     end
   end
+
+  it "checks per-platform overrides and resolves them for the database's platforms" do
+    importer = text_importer([] of Int32)
+    settings = importer.validate_settings(JSON.parse(%({"mode":"shout","platforms":{"ios":{"scale":2},"metal":{"scale":3}}})))
+    settings["platforms"].should eq(JSON.parse(%({"ios":{"scale":2},"metal":{"scale":3}})))
+    expect_raises(ArgumentError, /Unknown import setting size for words on ios/) do
+      importer.validate_settings(JSON.parse(%({"platforms":{"ios":{"size":2}}})))
+    end
+    expect_raises(ArgumentError, /at most 4/) { importer.validate_settings(JSON.parse(%({"platforms":{"ios":{"scale":9}}}))) }
+    expect_raises(ArgumentError, /must be a JSON object/) { importer.validate_settings(JSON.parse(%({"platforms":{"ios":1}}))) }
+
+    Content::Importer.resolve_settings(settings, [] of String).should eq(JSON.parse(%({"scale":1,"mode":"shout","trim":false})))
+    Content::Importer.resolve_settings(settings, ["desktop", "metal"])["scale"].should eq(JSON::Any.new(3_i64))
+    Content::Importer.resolve_settings(settings, ["metal", "ios"])["scale"].should eq(JSON::Any.new(2_i64))
+
+    with_database do |root|
+      imports = [] of Int32
+      database = Content::AssetDatabase.new(root, platforms: ["ios"])
+      importer = text_importer(imports)
+      database.register(importer)
+      database.scan
+      reference = database.entries.first.reference
+      database.update(reference, settings: JSON.parse(%({"mode":"shout","platforms":{"ios":{"scale":2}}})))
+      database.scan
+      database.effective_settings(reference)["scale"].should eq(JSON::Any.new(2_i64))
+      database.settings(reference)["platforms"]["ios"]["scale"].should eq(JSON::Any.new(2_i64))
+      importer.load(database.import(reference), database.effective_settings(reference)).should eq("HIHI")
+      ios_key = database.cache.key(database.entries.first.revision, database.effective_settings(reference), importer)
+      database.platforms = ["desktop"]
+      importer.load(database.import(reference), database.effective_settings(reference)).should eq("HI")
+      database.cache.key(database.entries.first.revision, database.effective_settings(reference), importer).should_not eq(ios_key)
+    end
+  end
+
+  it "mixes an importer's cache salt into artifact keys" do
+    salted = SaltedImporter.new
+    plain = Content::ArtifactCache.new(Dir.tempdir)
+    first = plain.key("abc", JSON.parse("{}"), salted)
+    salted.salt = "encoder-2"
+    plain.key("abc", JSON.parse("{}"), salted).should_not eq(first)
+    salted.salt = ""
+    plain.key("abc", JSON.parse("{}"), salted).should eq(first)
+  end
+
+  it "stages every asset's artifact at its path, outside the asset root" do
+    with_database do |root|
+      File.write(File.join(root, "notes.md"), "untracked")
+      Dir.mkdir_p(File.join(root, "deep"))
+      File.write(File.join(root, "deep", "more.words"), "yo")
+      database = Content::AssetDatabase.new(root)
+      database.register(UpperImporter.new)
+      database.scan
+      destination = File.join(Dir.tempdir, "garnet-stage-#{Random::Secure.hex(6)}")
+      begin
+        manifest = database.stage(destination)
+        File.read(File.join(destination, "hello.words")).should eq("HI")
+        File.read(File.join(destination, "deep", "more.words")).should eq("YO")
+        File.exists?(File.join(destination, "notes.md")).should be_false
+        File.exists?(File.join(destination, "hello.words.garnet.json")).should be_false
+        manifest.assets.map(&.path).sort!.should eq(["deep/more.words", "hello.words"])
+        manifest.assets.each do |asset|
+          asset.sha256.should eq(Content::FileSource.new(File.join(destination, asset.path)).revision)
+          asset.kind.should eq("words")
+        end
+        expect_raises(Content::AssetError, /inside the asset root/) { database.stage(File.join(root, "build")) }
+      ensure
+        FileUtils.rm_rf(destination)
+      end
+    end
+  end
+end
+
+# An importer whose cache salt tests can change.
+private class SaltedImporter < Content::Importer
+  property salt = ""
+
+  def kind : String
+    "salted"
+  end
+
+  def cache_salt(settings : JSON::Any) : String
+    salt
+  end
+end
+
+# Upper-cases `.words` sources into their artifacts.
+private class UpperImporter < Content::Importer
+  def kind : String
+    "words"
+  end
+
+  def extensions : Array(String)
+    [".words"]
+  end
+
+  def import(source : Content::Source, settings : JSON::Any, output : IO) : Nil
+    output << source.open(&.gets_to_end).upcase
+  end
 end

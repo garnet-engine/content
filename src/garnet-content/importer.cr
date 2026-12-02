@@ -87,13 +87,71 @@ module Garnet::Content
     # *settings* with every field present and checked: missing fields take
     # their defaults; an unknown key or a bad value raises `ArgumentError`.
     # An importer without fields accepts any object.
+    #
+    # The reserved `"platforms"` key holds per-platform overrides: an object
+    # from a platform name (such as `"desktop"`, `"ios"` or `"metal"`) to a
+    # partial settings object whose keys and values are checked like the
+    # base settings but not filled. `.resolve_settings` applies them.
+    #
+    # ```
+    # importer.validate_settings(JSON.parse(%({"compression": "bc7",
+    #   "platforms": {"ios": {"compression": "astc_6x6"}}})))
+    # ```
     def validate_settings(settings : JSON::Any) : JSON::Any
       values = settings.as_h? || raise ArgumentError.new("Import settings must be a JSON object")
       fields = settings_fields
       return settings if fields.empty?
-      unknown = values.keys - fields.map(&.key)
+      unknown = values.keys - fields.map(&.key) - [PLATFORMS]
       raise ArgumentError.new("Unknown import setting #{unknown.first} for #{kind}") unless unknown.empty?
-      JSON::Any.new(fields.to_h { |field| {field.key, field.check(values[field.key]? || field.default)} })
+      result = fields.to_h { |field| {field.key, field.check(values[field.key]? || field.default)} }
+      if overrides = values[PLATFORMS]?
+        result[PLATFORMS] = validate_overrides(overrides, fields)
+      end
+      JSON::Any.new(result)
+    end
+
+    # The sidecar key that holds per-platform setting overrides.
+    PLATFORMS = "platforms"
+
+    # *settings* for a build targeting *platforms*: the base settings with
+    # the `"platforms"` overrides of each listed platform applied in order
+    # (a later platform wins), and without the `"platforms"` key itself.
+    #
+    # ```
+    # settings = JSON.parse(%({"compression": "bc7", "platforms": {"metal": {"compression": "astc_6x6"}}}))
+    # Importer.resolve_settings(settings, ["desktop", "metal"])["compression"] # => "astc_6x6"
+    # Importer.resolve_settings(settings, ["desktop", "gl"])["compression"]    # => "bc7"
+    # ```
+    def self.resolve_settings(settings : JSON::Any, platforms : Enumerable(String)) : JSON::Any
+      values = settings.as_h? || return settings
+      overrides = values[PLATFORMS]?.try(&.as_h?)
+      return settings unless overrides || values.has_key?(PLATFORMS)
+      result = values.reject(PLATFORMS)
+      platforms.each do |platform|
+        overrides.try(&.[platform]?).try(&.as_h?).try { |changes| result.merge!(changes) }
+      end
+      JSON::Any.new(result)
+    end
+
+    # Extra text mixed into this importer's artifact cache keys for
+    # *settings*; empty by default. Return something that names what the
+    # output depends on beyond the source, settings and `#version`, such as
+    # an external encoder's version or its absence, so artifacts made
+    # without a tool are rebuilt once it is installed.
+    def cache_salt(settings : JSON::Any) : String
+      ""
+    end
+
+    private def validate_overrides(overrides : JSON::Any, fields : Array(SettingField)) : JSON::Any
+      platforms = overrides.as_h? || raise ArgumentError.new("Setting platforms must map platform names to settings")
+      JSON::Any.new(platforms.to_h do |platform, changes|
+        values = changes.as_h? || raise ArgumentError.new("Platform #{platform} settings must be a JSON object")
+        checked = values.to_h do |key, value|
+          field = fields.find(&.key.==(key)) || raise ArgumentError.new("Unknown import setting #{key} for #{kind} on #{platform}")
+          {key, field.check(value)}
+        end
+        {platform, JSON::Any.new(checked)}
+      end)
     end
 
     # Writes the derived artifact for *source* to *output*.
@@ -224,7 +282,8 @@ module Garnet::Content
   # Stores derived artifacts keyed by source revision, settings and importer version.
   #
   # Each key is the SHA-256 of the importer kind and version, the source's
-  # SHA-256 revision and the canonical settings JSON. Artifacts are written
+  # SHA-256 revision, the canonical settings JSON and the importer's
+  # `Importer#cache_salt`, when it has one. Artifacts are written
   # to a temporary file and renamed into place, so readers never observe a
   # partial artifact. A key's artifact never changes once written.
   class ArtifactCache
@@ -237,7 +296,10 @@ module Garnet::Content
 
     # Returns the cache key for *revision* imported by *importer* with *settings*.
     def key(revision : String, settings : JSON::Any, importer : Importer) : String
-      Content.sha256("#{importer.kind}\0#{importer.version}\0#{revision}\0#{ArtifactCache.canonical(settings)}")
+      text = "#{importer.kind}\0#{importer.version}\0#{revision}\0#{ArtifactCache.canonical(settings)}"
+      salt = importer.cache_salt(settings)
+      text += "\0#{salt}" unless salt.empty?
+      Content.sha256(text)
     end
 
     # Returns the cache-relative path of *key*.

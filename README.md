@@ -171,6 +171,41 @@ modified; its next `import` misses the cache and imports it again.
 settings to its block; loader importers keep the source bytes as the
 artifact and apply settings when the asset loads.
 
+Settings may hold per-platform overrides under the reserved `platforms`
+key, checked against the same fields:
+
+```json
+{"compression": "bc7", "mipmaps": true, "platforms": {"ios": {"compression": "astc_6x6"}}}
+```
+
+`AssetDatabase.new(root, platforms: ["ios", "metal"])` (or
+`database.platforms = [...]`) names the platforms imports target; each
+listed platform's overrides apply in order, a later one winning.
+`database.effective_settings(id)` returns the result (what `import` and
+`thumbnail` use) and `Importer.resolve_settings(settings, platforms)`
+computes it for any settings. Each platform set gets its own cached
+artifacts. An importer whose output depends on more than its source and
+settings, such as an external encoder that may be missing, returns that
+from `cache_salt(settings)`; it is mixed into the artifact key, so
+installing the encoder rebuilds artifacts made without it.
+
+#### Staging a build
+
+`database.stage(destination)` imports every tracked asset for the
+database's `platforms` and writes each artifact to `destination` at the
+asset's package-relative path, returning a `Manifest` of them with
+digests. Sidecars, untracked files and the artifact cache stay behind, so
+a build ships imported artifacts (such as compressed textures) under the
+names code and scenes already use. The destination must lie outside the
+asset root.
+
+```crystal
+database = Garnet::Content::AssetDatabase.new("assets", platforms: ["desktop", "metal"])
+database.register_defaults
+database.scan
+database.stage("build/Tideweave.app/Contents/Resources/assets")
+```
+
 #### Default importers
 
 Format shards register a process-wide default importer when required, using
@@ -184,7 +219,7 @@ to the earliest registered importer.
 
 | Shard | Kind | Extensions | Loader |
 | --- | --- | --- | --- |
-| `garnet-graphics-stb` | `texture` | `.png .jpg .jpeg .bmp .tga .gif .psd .pnm .ppm .pgm` | `Graphics::Texture.load(source, mipmaps:)` from the `mipmaps` setting; thumbnails |
+| `garnet-graphics-stb` | `texture` | `.png .jpg .jpeg .bmp .tga .gif .psd .pnm .ppm .pgm .ktx2 .hdr .exr` | `Graphics::Texture.load(source, mipmaps:)`; `compression`, `color_space` and `mipmaps` settings (BCn/ASTC KTX2 artifacts via `basisu`, float KTX2 for HDR); thumbnails |
 | `garnet-audio` | `sound` | `.wav .flac .mp3` | `Audio::Sound.load(source)` |
 | `garnet-text-harfbuzz` | `font` | `.ttf .otf .ttc .otc` | `Text::HarfBuzzFont.load(source)` |
 | `garnet-svg` | `svg` | `.svg` | `SVG::Document.load(source)` |
