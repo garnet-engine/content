@@ -339,8 +339,14 @@ module Garnet::Content
     def prune(keep : Enumerable(String)) : Nil
       wanted = keep.to_set
       return unless Dir.exists?(@directory)
-      Dir.glob(File.join(@directory, "*", "*")).each do |path|
-        File.delete?(path) unless wanted.includes?(File.basename(path))
+      # Lists the two levels rather than globbing them: `Dir.glob` reads `\`
+      # in Windows paths as an escape and would match nothing.
+      Dir.each_child(@directory) do |bucket|
+        bucket_dir = File.join(@directory, bucket)
+        next unless File.directory?(bucket_dir)
+        Dir.each_child(bucket_dir) do |name|
+          File.delete?(File.join(bucket_dir, name)) unless wanted.includes?(name)
+        end
       end
     end
 
