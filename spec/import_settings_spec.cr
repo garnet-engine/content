@@ -152,8 +152,12 @@ describe "import settings" do
           asset.kind.should eq("words")
         end
         expect_raises(Content::AssetError, /inside the asset root/) { database.stage(File.join(root, "build")) }
+        expect_raises(Content::AssetError, /inside the asset root/) { database.stage(root) }
+        # A sibling whose name merely starts with the root's is outside it.
+        database.stage("#{root}-sibling").assets.size.should eq(2)
       ensure
         FileUtils.rm_rf(destination)
+        FileUtils.rm_rf("#{root}-sibling")
       end
     end
   end

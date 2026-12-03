@@ -382,7 +382,7 @@ module Garnet::Content
     # ```
     def stage(destination : String) : Manifest
       target = real_destination(destination)
-      if target == @root || target.starts_with?(@root + File::SEPARATOR)
+      if within_root?(target)
         raise AssetError.new("Cannot stage assets inside the asset root #{@root}")
       end
       by_guid = @entries
@@ -394,6 +394,22 @@ module Garnet::Content
         dependencies = entry.dependencies.compact_map { |guid| by_guid[guid]?.try(&.reference) }
         Asset.new(entry.reference, entry.path, dependencies, FileSource.new(path).revision, kind: entry.kind, guid: entry.guid)
       end)
+    end
+
+    # Whether *path* (absolute) is `#root` or lies under it. Paths compare by
+    # component, so Windows paths match whatever their separators and, as on
+    # their file systems, their letter case.
+    private def within_root?(path : String) : Bool
+      root = Path[@root].normalize.parts
+      target = Path[path].normalize.parts
+      return false if target.size < root.size
+      root.each_with_index.all? do |part, index|
+        {% if flag?(:win32) %}
+          part.compare(target[index], case_insensitive: true).zero?
+        {% else %}
+          part == target[index]
+        {% end %}
+      end
     end
 
     # *path* expanded, with its deepest existing ancestor's symlinks resolved,
