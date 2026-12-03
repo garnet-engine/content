@@ -1,6 +1,6 @@
 module Garnet::Content
   # Pure-Crystal SHA-256 (FIPS 180-4) for targets without OpenSSL, such as
-  # the wasm32 web build. Mirrors the `Digest#update` and `#final` calls
+  # the wasm32 web build and Android. Mirrors the `Digest#update` and `#final` calls
   # `Content.sha256` makes.
   class SHA256
     K = StaticArray[

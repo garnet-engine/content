@@ -10,8 +10,8 @@
     fun sha256_update = CC_SHA256_Update(context : SHA256Context*, bytes : UInt8*, size : UInt32) : LibC::Int
     fun sha256_final = CC_SHA256_Final(output : UInt8*, context : SHA256Context*) : LibC::Int
   end
-{% elsif flag?(:wasm32) %}
-  # Stdlib digests need OpenSSL, which the web build does not link.
+{% elsif flag?(:wasm32) || flag?(:android) %}
+  # Stdlib digests need OpenSSL, which the web and Android builds do not link.
   require "./garnet-content/sha256"
 {% else %}
   require "digest/sha256"
@@ -54,7 +54,7 @@ module Garnet::Content
     {% if flag?(:ios) %}
       digest = uninitialized LibGarnetCommonCrypto::SHA256Context
       raise IO::Error.new("Could not initialize SHA-256") unless LibGarnetCommonCrypto.sha256_init(pointerof(digest)) == 1
-    {% elsif flag?(:wasm32) %}
+    {% elsif flag?(:wasm32) || flag?(:android) %}
       digest = SHA256.new
     {% else %}
       digest = Digest::SHA256.new
