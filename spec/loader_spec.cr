@@ -176,3 +176,23 @@ describe Garnet::Content::Loader do
     jobs.try &.close
   end
 end
+
+describe "Garnet::Content::Loader's own decode thread" do
+  it "retires its release queue when the loader closes" do
+    jobs = Garnet::Jobs.new(0)
+    loader = empty_loader(jobs)
+    released = Atomic(Int32).new(0)
+    decoder = loader.request([] of String) do |_|
+      # A resource the decode thread owns, still unreleased when it exits.
+      Garnet::ReleaseQueue.current.enqueue { released.add(1); nil }
+      Thread.current
+    end
+    thread = decoder.wait
+    thread.should_not be(Thread.current)
+    loader.close
+    released.get.should eq(1)
+    Garnet::ReleaseQueue.for(thread).retired?.should be_true
+  ensure
+    jobs.try &.close
+  end
+end
