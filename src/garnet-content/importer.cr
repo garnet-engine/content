@@ -39,6 +39,23 @@ module Garnet::Content
       value
     end
 
+    # The JSON Schema of this setting's values, with its label as the title.
+    def json_schema : JSON::Any
+      schema = {} of String => JSON::Any
+      case kind
+      when :boolean then schema["type"] = JSON::Any.new("boolean")
+      when :integer then schema["type"] = JSON::Any.new("integer")
+      when :number  then schema["type"] = JSON::Any.new("number")
+      when :string  then schema["type"] = JSON::Any.new("string")
+      else               schema["enum"] = JSON::Any.new((options || [] of String).map { |option| JSON::Any.new(option) })
+      end
+      minimum.try { |low| schema["minimum"] = JSON::Any.new(low) }
+      maximum.try { |high| schema["maximum"] = JSON::Any.new(high) }
+      label.try { |text| schema["title"] = JSON::Any.new(text) }
+      schema["default"] = default
+      JSON::Any.new(schema)
+    end
+
     private def check_number(value : JSON::Any) : Nil
       number = value.as_f? || value.as_i64?.try(&.to_f) || raise ArgumentError.new("Setting #{key} must be a number")
       raise ArgumentError.new("Setting #{key} must be a whole number") if kind == :integer && number != number.round
@@ -112,6 +129,31 @@ module Garnet::Content
 
     # The sidecar key that holds per-platform setting overrides.
     PLATFORMS = "platforms"
+
+    # The JSON Schema of this importer's settings (see `#validate_settings`):
+    # each field's schema, and per-platform overrides under `"platforms"`.
+    # An importer without fields accepts any object.
+    def settings_schema : JSON::Any
+      fields = settings_fields
+      properties = fields.to_h { |field| {field.key, field.json_schema} }
+      override = JSON::Any.new({
+        "type"                 => JSON::Any.new("object"),
+        "properties"           => JSON::Any.new(properties.dup),
+        "additionalProperties" => JSON::Any.new(false),
+      })
+      properties[PLATFORMS] = JSON::Any.new({
+        "type"                 => JSON::Any.new("object"),
+        "description"          => JSON::Any.new("Overrides per platform, such as desktop, ios or metal"),
+        "additionalProperties" => override,
+      })
+      JSON::Any.new({
+        "$schema"              => JSON::Any.new("https://json-schema.org/draft/2020-12/schema"),
+        "title"                => JSON::Any.new("#{kind} import settings"),
+        "type"                 => JSON::Any.new("object"),
+        "properties"           => JSON::Any.new(properties),
+        "additionalProperties" => JSON::Any.new(fields.empty?),
+      })
+    end
 
     # *settings* for a build targeting *platforms*: the base settings with
     # the `"platforms"` overrides of each listed platform applied in order
@@ -328,6 +370,29 @@ module Garnet::Content
         end
       end
       FileSource.new(path)
+    end
+
+    # Returns the absolute path the artifact for *key* has (or would have).
+    def path(key : String) : String
+      File.join(@directory, relative_path(key))
+    end
+
+    # Writes the artifact for *key* with the block even when one exists,
+    # replacing it in one rename once the block returns. If the block
+    # raises, the existing artifact stays.
+    def replace(key : String, & : IO ->) : FileSource
+      target = path(key)
+      Dir.mkdir_p(File.dirname(target))
+      temp = File.tempfile(".artifact-", dir: File.dirname(target))
+      begin
+        yield temp
+        temp.close
+        File.rename(temp.path, target)
+      ensure
+        temp.close unless temp.closed?
+        File.delete?(temp.path)
+      end
+      FileSource.new(target)
     end
 
     # Deletes the artifact for *key*, if any.

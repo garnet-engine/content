@@ -1,5 +1,8 @@
 require "json"
 require "uuid"
+require "./import_log"
+require "./asset_query"
+require "./thumbnail_task"
 
 module Garnet::Content
   # Reports an invalid asset reference, sidecar or database operation.
@@ -88,6 +91,8 @@ module Garnet::Content
     getter root : String
     # Returns the derived-artifact cache.
     getter cache : ArtifactCache
+    # Import outcomes, kept beside the cache (see `#import_status`).
+    getter import_log : ImportLog
     # The platforms imports target, in override order: each one's
     # `"platforms"` settings overrides apply to imports (see
     # `Importer.resolve_settings`). Empty by default, so imports use the
@@ -105,6 +110,7 @@ module Garnet::Content
       @root = File.realpath(root)
       raise AssetError.new("Asset root must be a directory") unless Dir.exists?(@root)
       @cache = ArtifactCache.new(cache || File.join(@root, ".garnet", "artifacts"))
+      @import_log = ImportLog.new(@cache.directory)
     end
 
     # Registers the importer for its kind. Duplicate kinds raise `ArgumentError`.
@@ -265,48 +271,80 @@ module Garnet::Content
       current.stamp = {Time::UNIX_EPOCH, -1_i64, Time::UNIX_EPOCH}
     end
 
-    # Moves an asset and its sidecar to package-relative *path*, keeping its GUID.
-    def move(reference : String, path : String) : Entry
-      current = entry(reference)
-      target = normalize(path)
-      raise AssetError.new("#{target} already exists") if File.exists?(absolute(target))
-      Dir.mkdir_p(File.dirname(absolute(target)))
-      File.rename(absolute(current.path), absolute(target))
-      File.rename(absolute(current.path) + SIDECAR, absolute(target) + SIDECAR)
-      scan
-      entry(current.guid)
-    end
-
     # Returns the derived artifact of *reference*, importing it on a cache miss.
     #
-    # Assets without a registered importer return their source.
+    # Assets without a registered importer return their source. Each import
+    # is recorded in `#import_log` (see `#import_status`).
     def import(reference : String) : Source
+      import(reference, force: false)
+    end
+
+    # Imports *reference* again even when its artifact is cached, replacing
+    # that artifact, and returns it. Use it after an importer's behavior
+    # changed without a version bump, or to check an import by hand. If the
+    # import fails, the cached artifact stays and the failure is recorded.
+    def reimport(reference : String) : Source
+      import(reference, force: true)
+    end
+
+    private def import(reference : String, *, force : Bool) : Source
       current = entry(reference)
       source = FileSource.new(absolute(current.path))
       raise ChangedSource.new("Content changed since the last scan: #{current.path}") unless source.revision == current.revision
       return source unless importer = @importers[current.kind]?
       settings = Importer.resolve_settings(current.settings, @platforms)
-      @cache.fetch(@cache.key(current.revision, settings, importer)) do |io|
-        importer.import(source, settings, io)
+      key = @cache.key(current.revision, settings, importer)
+      artifact = begin
+        if force
+          @cache.replace(key) { |io| importer.import(source, settings, io) }
+        else
+          @cache.fetch(key) { |io| importer.import(source, settings, io) }
+        end
+      rescue error
+        @import_log.failed(current.guid, key, error.message || error.class.name)
+        raise error
       end
+      @import_log.succeeded(current.guid, key)
+      artifact
     end
 
-    # Imports *reference* again even when its artifact is cached, replacing
-    # that artifact, and returns it. Use it after an importer's behavior
-    # changed without a version bump, or to check an import by hand.
-    def reimport(reference : String) : Source
+    # The outcome of *reference*'s latest import, if it was ever imported.
+    # Compare its `ImportStatus#key` with `#artifact_key` to tell whether
+    # it describes the current source and settings.
+    def import_status(reference : String) : ImportStatus?
+      @import_log[entry(reference).guid]?
+    end
+
+    # The artifact cache key *reference* imports to with its current
+    # source, settings and `#platforms`, or nil when it has no importer.
+    def artifact_key(reference : String) : String?
       current = entry(reference)
-      importer = @importers[current.kind]? || return import(reference)
-      key = @cache.key(current.revision, Importer.resolve_settings(current.settings, @platforms), importer)
-      @cache.delete(key)
-      import(reference)
+      importer = @importers[current.kind]? || return
+      @cache.key(current.revision, Importer.resolve_settings(current.settings, @platforms), importer)
+    end
+
+    # The artifact of *reference*'s newest successful import, if it is
+    # still cached, even when a later import failed.
+    def last_good_artifact(reference : String) : FileSource?
+      key = import_status(reference).try(&.last_good) || return
+      @cache.includes?(key) ? FileSource.new(@cache.path(key)) : nil
     end
 
     # Returns the derived artifact of *reference* as a file in the cache.
     #
-    # Assets without an importer are copied into the cache unchanged.
-    def artifact(reference : String) : FileSource
-      imported = import(reference)
+    # Assets without an importer are copied into the cache unchanged. With
+    # *fallback*, an import that fails returns `#last_good_artifact` instead
+    # of raising, when there is one; `#import_status` still reports the
+    # failure.
+    def artifact(reference : String, *, fallback : Bool = false) : FileSource
+      imported = begin
+        import(reference)
+      rescue error : ChangedSource
+        raise error
+      rescue error
+        raise error unless fallback && (last = last_good_artifact(reference))
+        return last
+      end
       return imported if imported.is_a?(FileSource) && imported.path.starts_with?(@cache.directory)
       current = entry(reference)
       @cache.fetch(Content.sha256("copy\0#{current.revision}")) { |io| imported.open { |input| IO.copy(input, io) } }
@@ -314,16 +352,17 @@ module Garnet::Content
 
     # Returns the cached thumbnail bytes of *reference*, or `nil` when its importer has none.
     def thumbnail(reference : String) : Bytes?
+      thumbnail_task(reference).try(&.run)
+    end
+
+    # The work of making *reference*'s thumbnail, to run on any thread (see
+    # `ThumbnailTask`), or nil when its kind has no importer.
+    def thumbnail_task(reference : String) : ThumbnailTask?
       current = entry(reference)
       return unless importer = @importers[current.kind]?
       settings = Importer.resolve_settings(current.settings, @platforms)
       key = Content.sha256("thumbnail\0#{@cache.key(current.revision, settings, importer)}")
-      unless @cache.includes?(key)
-        bytes = importer.thumbnail(source(reference), settings)
-        return unless bytes
-        @cache.fetch(key) { |io| io.write(bytes) }
-      end
-      @cache.fetch(key) { }.open(&.getb_to_end)
+      ThumbnailTask.new(current.guid, key, absolute(current.path), settings, importer, @cache)
     end
 
     # Returns the GUIDs *reference* depends on.
@@ -553,3 +592,5 @@ module Garnet::Content
     end
   end
 end
+
+require "./asset_library"

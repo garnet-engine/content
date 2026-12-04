@@ -166,10 +166,13 @@ each field's default. `database.update(id, settings:)` checks them with
 `importer.validate_settings` (filling missing fields and rejecting unknown
 keys or bad values with `AssetError`), and the next `scan` reports the asset
 modified; its next `import` misses the cache and imports it again.
-`database.reimport(id)` imports again even when the artifact is cached.
+`database.reimport(id)` imports again even when the artifact is cached,
+replacing the artifact only once the new import succeeds.
 `LoaderImporter.new(kind, extensions, settings_fields: [...])` passes the
 settings to its block; loader importers keep the source bytes as the
-artifact and apply settings when the asset loads.
+artifact and apply settings when the asset loads. `importer.settings_schema`
+(and `SettingField#json_schema`) describe the settings, platform overrides
+included, as JSON Schema for tools and agents.
 
 Settings may hold per-platform overrides under the reserved `platforms`
 key, checked against the same fields:
@@ -259,6 +262,45 @@ them still load.
 directions. `record_references(owner, ids)` adds references from outside
 the database, such as an open scene document's
 `SceneData::Registry#asset_references`.
+
+`uses(reference, depth)` and `used_by(reference, depth)` follow the graph
+as entries, nearest first; `unused(roots)` lists what the given entry
+points (such as a build's startup scenes) never reach, and `used_guids`
+what anything depends on.
+
+### Library: search, moves, trash and import status
+
+The services an asset browser needs live here, so every tool (the editor's
+modes, its MCP server, the CLI) shares them:
+
+* **Search.** `find("kind:texture in:ui -is:used crate")` parses an
+  `AssetQuery`: bare words match the path or logical ID; `kind:`, `ext:`,
+  `in:` (a folder and below), `id:`, `uses:`, `usedby:` and `is:` (`used`,
+  `named`, `failed`, `stale`, `missing`) filter, and `-` negates a term.
+  `folders` lists every folder that holds an asset.
+* **Moves that keep references.** References by GUID or logical ID
+  survive any move. `plan_move(reference, path)` lists the dependents and
+  every reference *by path* the move breaks, as `ReferenceFix`es: in
+  dependents, and the asset's own relative references when it changes
+  folder. `move(reference, path)` moves the file and sidecar (keeping the
+  GUID) and rewrites those references in JSON sources; references in other
+  files are in `MovePlan#unfixable`. `rename(reference, name)` moves within
+  the folder.
+* **Trash.** `trash(reference)` moves an asset and its sidecar to
+  `.garnet/trash/<guid>/` (skipped by `scan`) and returns a `TrashedAsset`;
+  `restore(guid)` puts it back with its GUID, logical ID and settings, and
+  `trashed` lists what the trash holds.
+* **Import status.** Every import is recorded in an `ImportLog`
+  (`import-log.json` in the cache directory, so it outlives the database).
+  `import_status(reference)` says whether the latest import failed and
+  why, and which artifact last imported cleanly; `artifact_key` is the key
+  the current source and settings import to. `artifact(reference,
+  fallback: true)` returns that last good artifact while a newer import
+  fails, and `last_good_artifact(reference)` returns it directly.
+* **Thumbnails off the main thread.** `thumbnail_task(reference)` captures
+  what making a thumbnail needs as a `ThumbnailTask`, whose `run` any thread
+  may call; bytes are cached by `ThumbnailTask#key`, which changes with the
+  source, its settings and the importer.
 
 ### Watching for changes
 
