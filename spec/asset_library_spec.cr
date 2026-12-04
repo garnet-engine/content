@@ -257,6 +257,121 @@ describe "Garnet::Content::AssetDatabase library services" do
     end
   end
 
+  it "plans and moves a folder, rewriting references into, out of and within it" do
+    with_library do |root, database|
+      icon = database.entry("art/ui/icon.txt")
+      File.write(File.join(root, "art", "ui", "readme.md"), "untracked")
+      # Within the folder: a relative path between two moved assets stays.
+      File.write(File.join(root, "art", "ui", "panel.json"), {refs: ["icon.txt", "../crate.txt"]}.to_json)
+      database.scan
+      plan = database.plan_move_folder("art/ui", "interface/hud")
+      plan.assets.map { |item| {item.from, item.to} }.should eq([
+        {"art/ui/icon.txt", "interface/hud/icon.txt"},
+        {"art/ui/panel.json", "interface/hud/panel.json"},
+      ])
+      plan.files.should eq(1)
+      plan.dependents.map { |guid| database.entry(guid).path }.sort!.should eq(["art/menu.json", "levels/one.json"])
+      plan.rewrites.map { |fix| {fix.owner_path, fix.from, fix.to} }.sort!.should eq([
+        {"art/menu.json", "ui/icon.txt", "../interface/hud/icon.txt"},
+        {"interface/hud/panel.json", "../crate.txt", "../../art/crate.txt"},
+        {"levels/one.json", "art/ui/icon.txt", "interface/hud/icon.txt"},
+      ])
+
+      moved = database.move_folder("art/ui", "interface/hud")
+      moved.map(&.path).should eq(["interface/hud/icon.txt", "interface/hud/panel.json"])
+      database.entry(icon.guid).path.should eq("interface/hud/icon.txt")
+      File.read(File.join(root, "interface", "hud", "readme.md")).should eq("untracked")
+      Dir.exists?(File.join(root, "art", "ui")).should be_false
+      database.entries.flat_map(&.unresolved).should be_empty
+      JSON.parse(File.read(File.join(root, "interface", "hud", "panel.json")))["refs"].should eq(JSON.parse(%(["icon.txt", "../../art/crate.txt"])))
+    end
+  end
+
+  it "renames folders and refuses moves into themselves or onto taken paths" do
+    with_library do |_root, database|
+      database.rename_folder("art/ui", "gui").map(&.path).should eq(["art/gui/icon.txt"])
+      expect_raises(Garnet::Content::AssetError, /into itself/) { database.plan_move_folder("art", "art/inner") }
+      expect_raises(Garnet::Content::AssetError, /already exists/) { database.plan_move_folder("art/gui", "levels") }
+      expect_raises(Garnet::Content::AssetError, /not a folder/) { database.plan_move_folder("art/crate.txt", "x") }
+      expect_raises(Garnet::Content::AssetError, /Invalid asset file name/) { database.rename_folder("art/gui", "a/b") }
+    end
+  end
+
+  it "keeps labels in sidecars and finds them with label:" do
+    with_library do |root, database|
+      sidecar = File.join(root, "art", "crate.txt.garnet.json")
+      data = JSON.parse(File.read(sidecar)).as_h
+      data["status"] = JSON::Any.new("review")
+      File.write(sidecar, data.to_json)
+      database.scan
+      database.update("props.crate", labels: ["biome:coast", " keep ", "keep", ""])
+      database.entry("props.crate").labels.should eq(["biome:coast", "keep"])
+      database.find("label:Biome:Coast").map(&.reference).should eq(["props.crate"])
+      database.find("-label:keep kind:note").map(&.path).should eq(["art/spare.txt", "art/ui/icon.txt"])
+      written = JSON.parse(File.read(sidecar))
+      written["labels"].should eq(JSON.parse(%(["biome:coast", "keep"])))
+      # Fields other tools keep in the sidecar survive.
+      written["status"].should eq("review")
+      # Labels apply at once: the next scan has nothing new to report.
+      database.scan.should be_empty
+      database.entry("props.crate").labels.should eq(["biome:coast", "keep"])
+      database.update("props.crate", labels: [] of String)
+      JSON.parse(File.read(sidecar))["labels"]?.should be_nil
+    end
+  end
+
+  it "finds sidecars that repeat importer defaults and compacts them" do
+    with_library do |root, database|
+      sidecar = File.join(root, "art", "spare.txt.garnet.json")
+      data = JSON.parse(File.read(sidecar)).as_h
+      data["settings"] = JSON.parse(%({"mode":"plain","size":12}))
+      File.write(sidecar, data.to_json)
+      database.scan
+      key = database.artifact_key("art/spare.txt")
+      database.pinned_defaults("art/spare.txt").should eq(["mode"])
+      database.compact_sidecars.should eq(["art/spare.txt"])
+      database.scan
+      database.settings("art/spare.txt").should eq(JSON.parse(%({"size":12})))
+      database.artifact_key("art/spare.txt").should eq(key)
+      database.compact_sidecars.should be_empty
+      # Settings equal to the defaults are never written.
+      database.update("art/spare.txt", settings: JSON.parse(%({"mode":"plain","size":8})))
+      database.scan
+      database.settings("art/spare.txt").should eq(JSON.parse("{}"))
+    end
+  end
+
+  it "copies files and folders in, renaming any that would replace a file" do
+    with_library do |_root, database|
+      outside = File.join(Dir.tempdir, "garnet-drop-#{Random::Secure.hex(6)}")
+      begin
+        Dir.mkdir_p(File.join(outside, "pack"))
+        File.write(File.join(outside, "crate.txt"), "new crate")
+        File.write(File.join(outside, "pack", "a.txt"), "a")
+        File.write(File.join(outside, "pack", "notes.md"), "untracked")
+        copied = database.copy_in([File.join(outside, "crate.txt"), File.join(outside, "pack")], "art")
+        copied.should eq(["art/crate 2.txt", "art/pack"])
+        database.entry("art/crate 2.txt").kind.should eq("note")
+        database.entry("art/pack/a.txt").kind.should eq("note")
+        database.entry?("art/pack/notes.md").should be_nil
+        database.entry("props.crate").path.should eq("art/crate.txt")
+        expect_raises(Garnet::Content::AssetError, /inside the asset root/) do
+          database.copy_in([File.join(database.root, "art", "spare.txt")], "levels")
+        end
+      ensure
+        FileUtils.rm_r(outside) if Dir.exists?(outside)
+      end
+    end
+  end
+
+  it "reports each asset's size and modification time" do
+    with_library do |root, database|
+      entry = database.entry("art/spare.txt")
+      entry.size.should eq(5)
+      entry.modified.should eq(File.info(File.join(root, "art", "spare.txt")).modification_time)
+    end
+  end
+
   it "describes import settings as JSON Schema" do
     schema = NoteImporter.new.settings_schema
     schema["properties"]["mode"]["enum"].should eq(JSON.parse(%(["plain", "loud"])))

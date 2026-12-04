@@ -14,6 +14,7 @@ module Garnet::Content
   # * `ext:png`: the file extension;
   # * `in:ui/icons`: assets in that folder or below it;
   # * `id:hero`: logical IDs containing the text;
+  # * `label:biome:coast`: assets with that label (ignoring case);
   # * `uses:hero` / `usedby:level`: assets that depend on, or that a given
   #   asset depends on, directly;
   # * `is:STATE`, where STATE is `used` (something depends on it), `named`
@@ -29,7 +30,7 @@ module Garnet::Content
     # One condition: *field* is nil for a bare word.
     record Term, field : String?, value : String, negated : Bool = false
 
-    FIELDS = {"kind", "ext", "in", "id", "uses", "usedby", "is"}
+    FIELDS = {"kind", "ext", "in", "id", "label", "uses", "usedby", "is"}
     STATES = {"used", "named", "failed", "stale", "missing"}
 
     getter terms : Array(Term)
@@ -75,6 +76,7 @@ module Garnet::Content
                     when "ext"    then File.extname(entry.path).lchop('.').compare(term.value.lchop('.'), case_insensitive: true).zero?
                     when "in"     then within?(entry.path, term.value)
                     when "id"     then entry.id.try(&.downcase.includes?(term.value.downcase)) || false
+                    when "label"  then entry.labels.any? { |label| label.compare(term.value, case_insensitive: true).zero? }
                     when "uses"   then database.entry?(term.value).try { |other| entry.dependencies.includes?(other.guid) } || false
                     when "usedby" then database.entry?(term.value).try(&.dependencies.includes?(entry.guid)) || false
                     else

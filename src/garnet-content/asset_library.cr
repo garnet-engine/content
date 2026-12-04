@@ -33,6 +33,41 @@ module Garnet::Content
     end
   end
 
+  # One asset a folder move relocates: its GUID and paths before and after.
+  record FolderMoveItem, guid : String, from : String, to : String do
+    include JSON::Serializable
+  end
+
+  # What moving a folder changes (see `AssetDatabase#plan_move_folder`):
+  # every asset in it moves with its sidecar, keeping its GUID, and
+  # references by path are rewritten as for a single asset (`MovePlan`).
+  class FolderMovePlan
+    include JSON::Serializable
+
+    # The folder's asset paths before and after.
+    getter from : String, to : String
+    # The tracked assets in the folder (and below it), and where they go.
+    getter assets : Array(FolderMoveItem)
+    # Assets outside the folder that depend on one inside it, by GUID.
+    getter dependents : Array(String)
+    # References by path that the move rewrites, or reports.
+    getter fixes : Array(ReferenceFix)
+    # How many untracked files (without sidecars) move along.
+    getter files : Int32
+
+    def initialize(@from : String, @to : String, @assets : Array(FolderMoveItem), @dependents : Array(String),
+                   @fixes : Array(ReferenceFix), @files : Int32)
+    end
+
+    def rewrites : Array(ReferenceFix)
+      @fixes.select(&.rewritable)
+    end
+
+    def unfixable : Array(ReferenceFix)
+      @fixes.reject(&.rewritable)
+    end
+  end
+
   # An asset moved to the trash (see `AssetDatabase#trash`): restorable,
   # GUID and all, with `AssetDatabase#restore`.
   record TrashedAsset, guid : String, path : String, kind : String, id : String?, time : Time do
@@ -109,8 +144,112 @@ module Garnet::Content
         raise AssetError.new("#{target} already exists")
       end
       dependents = @entries.each_value.select(&.dependencies.includes?(current.guid)).to_a
-      fixes = dependents.flat_map { |owner| dependent_fixes(owner, current, target) } + own_fixes(current, target)
+      fixes = target == current.path ? [] of ReferenceFix : move_fixes({current.guid => target})
       MovePlan.new(current.guid, current.path, target, dependents.map(&.guid), fixes)
+    end
+
+    # What moving folder *from* (an asset path) to *to* changes: the
+    # assets in it and where each goes, the assets outside it that depend
+    # on them, and the references by path `#move_folder` rewrites. Raises
+    # `AssetError` when *from* is no folder, *to* exists, lies inside
+    # *from* or leaves the asset root.
+    def plan_move_folder(from : String, to : String) : FolderMovePlan
+      source = normalize(from)
+      target = normalize(to)
+      raise AssetError.new("#{source} is not a folder") unless Dir.exists?(absolute(source))
+      raise AssetError.new("#{target} already exists") if File.exists?(absolute(target))
+      if target == source || target.starts_with?("#{source}/")
+        raise AssetError.new("Cannot move #{source} into itself")
+      end
+      prefix = "#{source}/"
+      inside = @entries.each_value.select(&.path.starts_with?(prefix)).to_a.sort_by!(&.path)
+      moves = inside.to_h { |entry| {entry.guid, "#{target}/#{entry.path[prefix.size..]}"} }
+      dependents = @entries.each_value.select do |entry|
+        !moves.has_key?(entry.guid) && entry.dependencies.any? { |guid| moves.has_key?(guid) }
+      end.map(&.guid).to_a
+      items = inside.map { |entry| FolderMoveItem.new(entry.guid, entry.path, moves[entry.guid]) }
+      FolderMovePlan.new(source, target, items, dependents, move_fixes(moves), count_files(absolute(source)) - inside.size * 2)
+    end
+
+    # Moves folder *from* to asset path *to* with everything in it, keeping
+    # every asset's GUID, and returns the moved entries. With
+    # *fix_references*, references by path to and from the moved assets
+    # are rewritten (see `#plan_move_folder`).
+    def move_folder(from : String, to : String, *, fix_references : Bool = true) : Array(Entry)
+      plan = plan_move_folder(from, to)
+      Dir.mkdir_p(File.dirname(absolute(plan.to)))
+      File.rename(absolute(plan.from), absolute(plan.to))
+      plan.rewrites.each { |fix| rewrite(fix) } if fix_references
+      scan
+      plan.assets.compact_map { |item| @entries[item.guid]? }
+    end
+
+    # Renames folder *from* within its parent to *name* (see `#move_folder`).
+    def rename_folder(from : String, name : String, *, fix_references : Bool = true) : Array(Entry)
+      check_name(name)
+      parent = File.dirname(normalize(from))
+      move_folder(from, parent == "." ? name : "#{parent}/#{name}", fix_references: fix_references)
+    end
+
+    # Copies the files and folders at *sources* (absolute paths outside
+    # the asset root, such as files dropped from the OS) into asset folder
+    # *folder* (`""` for the root), renaming any that would replace a file
+    # (`crate.png` becomes `crate 2.png`), scans, and returns the asset
+    # paths of the copies. Files no importer claims are copied but not tracked.
+    def copy_in(sources : Enumerable(String), folder : String = "") : Array(String)
+      base = folder.empty? ? "" : normalize(folder)
+      Dir.mkdir_p(base.empty? ? @root : absolute(base))
+      copied = sources.map do |source|
+        raise AssetError.new("#{source} does not exist") unless File.exists?(source)
+        if within_root?(File.expand_path(source))
+          raise AssetError.new("#{source} is already inside the asset root")
+        end
+        name = free_name(base, File.basename(source))
+        target = base.empty? ? name : "#{base}/#{name}"
+        copy_tree(source, absolute(target))
+        target
+      end
+      scan
+      copied
+    end
+
+    # *name* in *folder*, or the first of `name 2.ext`, `name 3.ext`, …
+    # that no file there has.
+    private def free_name(folder : String, name : String) : String
+      taken = ->(candidate : String) do
+        path = folder.empty? ? candidate : "#{folder}/#{candidate}"
+        File.exists?(absolute(path)) || File.exists?(absolute(path) + SIDECAR)
+      end
+      return name unless taken.call(name)
+      extension = File.extname(name)
+      stem = name.rchop(extension)
+      (2..).each do |number|
+        candidate = "#{stem} #{number}#{extension}"
+        return candidate unless taken.call(candidate)
+      end
+      name
+    end
+
+    private def copy_tree(source : String, target : String) : Nil
+      if File.directory?(source)
+        Dir.mkdir_p(target)
+        Dir.each_child(source) do |child|
+          next if child.starts_with?('.') || child.ends_with?(SIDECAR)
+          copy_tree(File.join(source, child), File.join(target, child))
+        end
+      else
+        File.copy(source, target)
+      end
+    end
+
+    # How many regular files *directory* holds, at any depth.
+    private def count_files(directory : String) : Int32
+      count = 0
+      Dir.each_child(directory) do |name|
+        path = File.join(directory, name)
+        count += File.directory?(path) ? count_files(path) : 1
+      end
+      count
     end
 
     # Moves an asset and its sidecar to package-relative *path*, keeping its
@@ -131,9 +270,7 @@ module Garnet::Content
 
     # Renames an asset within its folder to file name *name* (see `#move`).
     def rename(reference : String, name : String, *, fix_references : Bool = true) : Entry
-      if name.empty? || name.includes?('/') || name.includes?('\\') || name.starts_with?('.')
-        raise AssetError.new("Invalid asset file name #{name.inspect}")
-      end
+      check_name(name)
       current = entry(reference)
       folder = File.dirname(current.path)
       move(current.guid, folder == "." ? name : "#{folder}/#{name}", fix_references: fix_references)
@@ -191,27 +328,42 @@ module Garnet::Content
       entry(guid)
     end
 
-    # The references by path in *owner* that moving *current* to *target* breaks.
-    private def dependent_fixes(owner : Entry, current : Entry, target : String) : Array(ReferenceFix)
-      owner.raw_dependencies.compact_map do |raw|
-        next if raw == current.guid || raw == current.id
-        rooted = raw == current.path
-        next unless rooted || normalize_from(owner.path, raw) == current.path
-        replacement = rooted ? target : relative_path(owner.path, target, current.guid)
-        ReferenceFix.new(owner.guid, owner.path, raw, replacement, json?(owner.path)) unless raw == replacement
+    private def check_name(name : String) : Nil
+      if name.empty? || name.includes?('/') || name.includes?('\\') || name.starts_with?('.')
+        raise AssetError.new("Invalid asset file name #{name.inspect}")
       end
     end
 
-    # *current*'s own relative references that moving it to *target* breaks.
-    private def own_fixes(current : Entry, target : String) : Array(ReferenceFix)
-      rewritable = json?(current.path)
-      current.raw_dependencies.compact_map do |raw|
-        # GUIDs, logical IDs and root-relative paths resolve wherever the asset is.
-        next if entry?(raw)
-        dependency = entry?(normalize_from(current.path, raw)) || next
-        replacement = relative_path(target, dependency.path, dependency.guid)
-        ReferenceFix.new(current.guid, target, raw, replacement, rewritable) unless raw == replacement
+    # The references by path that moving assets (GUID to new asset path in
+    # *moves*) breaks: references to a moved asset by its root path or a
+    # path relative to the referring asset, and a moved asset's own
+    # relative references. Each fix names its owner by the path it has
+    # after the move. References by GUID or logical ID resolve wherever
+    # the asset is, and so do root paths to assets that stay.
+    private def move_fixes(moves : Hash(String, String)) : Array(ReferenceFix)
+      entries.flat_map do |owner|
+        owner_path = moves[owner.guid]? || owner.path
+        found = owner.raw_dependencies.compact_map do |raw|
+          replacement = moved_reference(owner, owner_path, raw, moves) || next
+          {raw, replacement}
+        end
+        next [] of ReferenceFix if found.empty?
+        rewritable = json?(owner.path)
+        found.map { |raw, replacement| ReferenceFix.new(owner.guid, owner_path, raw, replacement, rewritable) }
       end
+    end
+
+    # What reference *raw* of *owner* (at *owner_path* after the move)
+    # must become, or nil when it keeps resolving.
+    private def moved_reference(owner : Entry, owner_path : String, raw : String, moves : Hash(String, String)) : String?
+      return if @entries.has_key?(raw) || @by_id.has_key?(raw)
+      rooted = @by_path[raw]?
+      target = rooted || @by_path[normalize_from(owner.path, raw)]? || return
+      return if target.guid == owner.guid
+      return unless moves.has_key?(owner.guid) || moves.has_key?(target.guid)
+      target_path = moves[target.guid]? || target.path
+      replacement = rooted ? target_path : relative_path(owner_path, target_path, target.guid)
+      replacement unless replacement == raw
     end
 
     private def walk(start : Entry, depth : Int32, & : Entry -> Array(Entry)) : Array(Entry)

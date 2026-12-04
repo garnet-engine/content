@@ -106,7 +106,9 @@ describe Garnet::Content::AssetDatabase do
       database.entries.map(&.path).should eq(%w(words/a.txt words/b.txt))
       a = database.entry("words/a.txt")
       a.kind.should eq("words")
-      a.settings["case"].should eq(JSON::Any.new("upper"))
+      # Sidecars start without settings; imports get the importer's defaults.
+      a.settings.should eq(JSON.parse("{}"))
+      database.effective_settings(a.guid)["case"].should eq(JSON::Any.new("upper"))
       File.exists?(File.join(root, "words", "a.txt.garnet.json")).should be_true
       File.exists?(File.join(root, "notes.md.garnet.json")).should be_false
       database.kind?(a.guid).should eq("words")

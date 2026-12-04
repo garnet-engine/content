@@ -96,23 +96,30 @@ module Garnet::Content
       [] of SettingField
     end
 
-    # Returns the settings written to a new sidecar: each field's default.
+    # Returns each field's default. New sidecars start empty and imports
+    # fill these in (see `#complete_settings`).
     def default_settings : JSON::Any
       JSON::Any.new(settings_fields.to_h { |field| {field.key, field.default} })
     end
 
-    # *settings* with every field present and checked: missing fields take
-    # their defaults; an unknown key or a bad value raises `ArgumentError`.
-    # An importer without fields accepts any object.
+    # *settings* checked, keeping only what differs from the defaults: an
+    # unknown key or a bad value raises `ArgumentError`, and a field set to
+    # its default is dropped, so sidecars store only real choices and a new
+    # importer default reaches every asset that never chose otherwise. An
+    # importer without fields accepts any object. `#complete_settings`
+    # fills the defaults back in for an import.
     #
     # The reserved `"platforms"` key holds per-platform overrides: an object
     # from a platform name (such as `"desktop"`, `"ios"` or `"metal"`) to a
     # partial settings object whose keys and values are checked like the
-    # base settings but not filled. `.resolve_settings` applies them.
+    # base settings. Overrides are kept even when they equal a default,
+    # since they replace the base value on that platform.
+    # `.resolve_settings` applies them.
     #
     # ```
-    # importer.validate_settings(JSON.parse(%({"compression": "bc7",
+    # importer.validate_settings(JSON.parse(%({"compression": "bc7", "mipmaps": false,
     #   "platforms": {"ios": {"compression": "astc_6x6"}}})))
+    # # => {"compression": "bc7", "platforms": {"ios": {"compression": "astc_6x6"}}}
     # ```
     def validate_settings(settings : JSON::Any) : JSON::Any
       values = settings.as_h? || raise ArgumentError.new("Import settings must be a JSON object")
@@ -120,11 +127,51 @@ module Garnet::Content
       return settings if fields.empty?
       unknown = values.keys - fields.map(&.key) - [PLATFORMS]
       raise ArgumentError.new("Unknown import setting #{unknown.first} for #{kind}") unless unknown.empty?
-      result = fields.to_h { |field| {field.key, field.check(values[field.key]? || field.default)} }
+      defaults = default_settings
+      result = {} of String => JSON::Any
+      fields.each do |field|
+        value = values[field.key]? || next
+        field.check(value)
+        result[field.key] = value unless (default = defaults[field.key]?) && Importer.same_value?(value, default)
+      end
       if overrides = values[PLATFORMS]?
-        result[PLATFORMS] = validate_overrides(overrides, fields)
+        checked = validate_overrides(overrides, fields)
+        result[PLATFORMS] = checked unless checked.as_h.empty?
       end
       JSON::Any.new(result)
+    end
+
+    # *settings* with every field present: missing fields take their
+    # defaults. The `"platforms"` overrides stay as they are; resolve them
+    # first (`.resolve_settings`) for the values one build imports with.
+    # Importers receive complete settings from `AssetDatabase`.
+    def complete_settings(settings : JSON::Any) : JSON::Any
+      values = settings.as_h? || return settings
+      defaults = default_settings.as_h? || return settings
+      return settings if defaults.each_key.all? { |key| values.has_key?(key) }
+      JSON::Any.new(defaults.merge(values))
+    end
+
+    # The keys of *settings* (not its overrides) whose values equal their
+    # field's default: what `#validate_settings` would drop.
+    def default_keys(settings : JSON::Any) : Array(String)
+      values = settings.as_h? || return [] of String
+      defaults = default_settings
+      settings_fields.compact_map do |field|
+        value = values[field.key]? || next
+        default = defaults[field.key]? || next
+        field.key if Importer.same_value?(value, default)
+      end
+    end
+
+    # Whether two setting values are equal, comparing numbers by value so
+    # `1` and `1.0` match.
+    def self.same_value?(a : JSON::Any, b : JSON::Any) : Bool
+      if (x = a.raw).is_a?(Int64 | Float64) && (y = b.raw).is_a?(Int64 | Float64)
+        x.to_f == y.to_f
+      else
+        a == b
+      end
     end
 
     # The sidecar key that holds per-platform setting overrides.
@@ -307,9 +354,10 @@ module Garnet::Content
       super
     end
 
-    # Decodes an artifact (or source) with the wrapped loader.
+    # Decodes an artifact (or source) with the wrapped loader. Missing
+    # settings take their defaults (see `#complete_settings`).
     def load(source : Source, settings : JSON::Any = default_settings) : T
-      @load.call(source, settings)
+      @load.call(source, complete_settings(Importer.resolve_settings(settings, [] of String)))
     end
 
     def dependencies(source : Source, settings : JSON::Any) : Array(String)
