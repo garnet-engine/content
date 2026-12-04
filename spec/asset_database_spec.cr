@@ -81,6 +81,24 @@ describe Garnet::Content::AssetDatabase do
     end
   end
 
+  it "leaves out files an ignore predicate claims" do
+    with_database do |root, database|
+      Dir.mkdir_p(File.join(root, "words", "a.txt.takes"))
+      File.write(File.join(root, "words", "a.txt.takes", "one.txt"), "side\n")
+      database.scan.map(&.path).sort!.should eq(["words/a.txt", "words/a.txt.takes/one.txt", "words/b.txt"])
+
+      database.ignore(&.includes?(".takes/"))
+      database.ignored?("words/a.txt.takes/one.txt").should be_true
+      database.ignored?("words/a.txt").should be_false
+      changes = database.scan
+      changes.map { |change| {change.kind, change.path} }.should eq([{Garnet::Content::AssetDatabase::ChangeKind::Removed, "words/a.txt.takes/one.txt"}])
+      File.write(File.join(root, "words", "a.txt.takes", "two.txt"), "side\n")
+      database.scan.should be_empty
+      File.exists?(File.join(root, "words", "a.txt.takes", "two.txt" + Garnet::Content::AssetDatabase::SIDECAR)).should be_false
+      database.entries.map(&.path).should eq(["words/a.txt", "words/b.txt"])
+    end
+  end
+
   it "tracks files with stable GUIDs, kinds and import settings in sidecars" do
     with_database do |root, database, _importer|
       changes = database.scan

@@ -100,6 +100,7 @@ module Garnet::Content
     # `["desktop", "metal"]` or `["ios", "metal"]`.
     property platforms : Array(String) = [] of String
     @importers = {} of String => Importer
+    @ignores = [] of String -> Bool
     @entries = {} of String => Entry
     @references = {} of String => Set(String)
 
@@ -119,6 +120,20 @@ module Garnet::Content
         raise ArgumentError.new("Invalid or duplicate importer kind #{importer.kind}")
       end
       @importers[importer.kind] = importer
+    end
+
+    # Leaves out every file *predicate* claims, given its package-relative
+    # path with `/` separators: such a file gets no sidecar, and `#scan`
+    # neither tracks it nor imports it. Use it for files another asset owns,
+    # such as the side files an editable document keeps beside its main
+    # file. A tracked file that becomes ignored is reported as removed.
+    def ignore(&predicate : String -> Bool) : Nil
+      @ignores << predicate
+    end
+
+    # Whether an `#ignore` predicate claims package-relative *path*.
+    def ignored?(path : String) : Bool
+      @ignores.any?(&.call(path))
     end
 
     # Registers each process-wide default importer (see `Importer.register`)
@@ -543,7 +558,7 @@ module Garnet::Content
           path = absolute(relative)
           if Dir.exists?(path)
             pending << relative
-          elsif !name.ends_with?(SIDECAR)
+          elsif !name.ends_with?(SIDECAR) && !ignored?(relative)
             yield relative
           end
         end

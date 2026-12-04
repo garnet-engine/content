@@ -145,7 +145,10 @@ references (GUIDs, logical IDs, or paths relative to the asset) to GUIDs.
 It reports `Added`, `Modified`, `Moved` and `Removed` changes. `track(path,
 kind, id:)` starts tracking a file without a registered extension, and
 `update(reference, settings:, id:)` rewrites a sidecar. Directories starting
-with `.` are skipped.
+with `.` are skipped, and so is every file an `ignore { |path| ... }`
+predicate claims (given its package-relative path). The editor uses that for
+the side files documents keep beside their main file, so an importer never
+claims them.
 
 ### Importers and the artifact cache
 
