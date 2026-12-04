@@ -267,6 +267,10 @@ module Garnet::Content
           job.call
           @lock.synchronize { @finished.broadcast }
         end
+      ensure
+        # Decoders may create thread-owned native resources (Spine assets,
+        # for example) here; the thread is ending, so retire its queue.
+        Garnet::ReleaseQueue.retire
       end
     end
 
