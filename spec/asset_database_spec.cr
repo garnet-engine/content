@@ -70,6 +70,17 @@ private def pump_until(store, &done : -> Bool)
 end
 
 describe Garnet::Content::AssetDatabase do
+  it "tracks and finds paths built with the platform's separator" do
+    with_database do |root, database, _importer|
+      Dir.mkdir_p(File.join(root, "docs"))
+      File.write(File.join(root, "docs", "readme.md"), "hello")
+      native = File.join("docs", "readme.md") # docs\readme.md on Windows
+      database.track(native, "notes").path.should eq("docs/readme.md")
+      database.entry?(native).try(&.path).should eq("docs/readme.md")
+      database.move(native, File.join("docs", "intro.md")).path.should eq("docs/intro.md")
+    end
+  end
+
   it "tracks files with stable GUIDs, kinds and import settings in sidecars" do
     with_database do |root, database, _importer|
       changes = database.scan

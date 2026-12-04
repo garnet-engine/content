@@ -201,7 +201,16 @@ module Garnet::Content
     def entry?(reference : String) : Entry?
       @entries[reference]? ||
         @entries.each_value.find { |entry| entry.id == reference } ||
-        @entries.each_value.find { |entry| entry.path == reference }
+        @entries.each_value.find { |entry| entry.path == reference } ||
+        path_entry?(reference)
+    end
+
+    # On Windows, finds an entry by a path written with `\\` separators.
+    private def path_entry?(reference : String) : Entry?
+      posix = posix_separators(reference)
+      return if posix == reference
+      path = Path.posix(posix).normalize.to_s
+      @entries.each_value.find { |entry| entry.path == path }
     end
 
     # Returns the entry for *reference*, raising `AssetError` if it is unknown.
@@ -516,12 +525,23 @@ module Garnet::Content
       @importers.each_value.find(&.extensions.includes?(extension))
     end
 
+    # Package-relative paths always use `/`. On Windows, `\\` is a separator
+    # too, so paths built with `File.join` or `Path` work; elsewhere it is an
+    # ordinary file name character.
     private def normalize(path : String) : String
-      relative = Path.posix(path).normalize.to_s
+      relative = Path.posix(posix_separators(path)).normalize.to_s
       if relative.starts_with?('/') || relative == "." || relative.starts_with?("../") || relative == ".."
         raise AssetError.new("Asset path must be relative to the database root: #{path}")
       end
       relative
+    end
+
+    private def posix_separators(path : String) : String
+      {% if flag?(:win32) %}
+        path.tr("\\", "/")
+      {% else %}
+        path
+      {% end %}
     end
 
     private def absolute(relative : String) : String
