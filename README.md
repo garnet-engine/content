@@ -297,6 +297,10 @@ modes, its MCP server, the CLI) shares them:
   the current source and settings import to. `artifact(reference,
   fallback: true)` returns that last good artifact while a newer import
   fails, and `last_good_artifact(reference)` returns it directly.
+* **Imports off the main thread.** `import_task(reference)` captures one
+  asset's import as an `ImportTask`: `run` reimports it on any thread
+  (replacing the artifact only on success, recording the outcome in the
+  log) and `fetch` imports on a cache miss.
 * **Thumbnails off the main thread.** `thumbnail_task(reference)` captures
   what making a thumbnail needs as a `ThumbnailTask`, whose `run` any thread
   may call; bytes are cached by `ThumbnailTask#key`, which changes with the

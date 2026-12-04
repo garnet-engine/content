@@ -230,6 +230,20 @@ describe "Garnet::Content::AssetDatabase library services" do
     end
   end
 
+  it "reimports on another thread through an import task" do
+    with_library do |root, database|
+      task = database.import_task("art/spare.txt") || fail "no task"
+      task.key.should eq(database.artifact_key("art/spare.txt"))
+      channel = Channel(String).new(1)
+      Thread.new { channel.send(File.read(task.run.path)) }.join
+      channel.receive.should eq("spare")
+      database.import_status("art/spare.txt").try(&.failed?).should be_false
+      database.import_task("level.one").should_not be_nil
+      File.write(File.join(root, "art", "spare.txt"), "changed")
+      expect_raises(Garnet::Content::ChangedSource) { task.run }
+    end
+  end
+
   it "makes thumbnails through tasks that cache their bytes" do
     with_library do |_root, database|
       task = database.thumbnail_task("art/spare.txt") || fail "no task"

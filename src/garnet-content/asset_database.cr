@@ -291,21 +291,18 @@ module Garnet::Content
       current = entry(reference)
       source = FileSource.new(absolute(current.path))
       raise ChangedSource.new("Content changed since the last scan: #{current.path}") unless source.revision == current.revision
-      return source unless importer = @importers[current.kind]?
+      task = import_task(current.guid) || return source
+      force ? task.run : task.fetch
+    end
+
+    # The work of importing *reference*, to run on any thread (see
+    # `ImportTask`), or nil when its kind has no importer.
+    def import_task(reference : String) : ImportTask?
+      current = entry(reference)
+      importer = @importers[current.kind]? || return
       settings = Importer.resolve_settings(current.settings, @platforms)
-      key = @cache.key(current.revision, settings, importer)
-      artifact = begin
-        if force
-          @cache.replace(key) { |io| importer.import(source, settings, io) }
-        else
-          @cache.fetch(key) { |io| importer.import(source, settings, io) }
-        end
-      rescue error
-        @import_log.failed(current.guid, key, error.message || error.class.name)
-        raise error
-      end
-      @import_log.succeeded(current.guid, key)
-      artifact
+      ImportTask.new(current.guid, @cache.key(current.revision, settings, importer), absolute(current.path),
+        current.revision, settings, importer, @cache, @import_log)
     end
 
     # The outcome of *reference*'s latest import, if it was ever imported.
