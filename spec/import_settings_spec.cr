@@ -44,10 +44,16 @@ describe Content::SettingField do
 end
 
 describe "import settings" do
-  it "writes field defaults to new sidecars and fills missing settings" do
+  it "keeps only settings that differ from the defaults and fills the defaults for imports" do
     importer = text_importer([] of Int32)
     importer.default_settings.should eq(JSON.parse(%({"scale":1,"mode":"plain","trim":false})))
-    importer.validate_settings(JSON.parse(%({"mode":"shout"}))).should eq(JSON.parse(%({"scale":1,"mode":"shout","trim":false})))
+    importer.validate_settings(JSON.parse(%({"mode":"shout"}))).should eq(JSON.parse(%({"mode":"shout"})))
+    # A value equal to its default, even written as 1.0, is dropped.
+    importer.validate_settings(JSON.parse(%({"mode":"plain","scale":1.0,"trim":true}))).should eq(JSON.parse(%({"trim":true})))
+    importer.default_keys(JSON.parse(%({"mode":"plain","scale":2,"trim":false}))).should eq(["mode", "trim"])
+    importer.complete_settings(JSON.parse(%({"mode":"shout"}))).should eq(JSON.parse(%({"scale":1,"mode":"shout","trim":false})))
+    # Overrides stay, even when they equal a default.
+    importer.validate_settings(JSON.parse(%({"platforms":{"ios":{"mode":"plain"},"gl":{}}}))).should eq(JSON.parse(%({"platforms":{"ios":{"mode":"plain"},"gl":{}}})))
     expect_raises(ArgumentError, /Unknown import setting size/) { importer.validate_settings(JSON.parse(%({"size":2}))) }
     plain = Content::LoaderImporter(String).new("raw", [".raw"]) { |source, _settings| source.open(&.gets_to_end) }
     plain.default_settings.should eq(JSON.parse("{}"))
@@ -64,7 +70,9 @@ describe "import settings" do
       loaded = ->(reference : String) { importer.load(database.import(reference), database.settings(reference)) }
       database.scan
       entry = database.entries.first
-      database.settings(entry.reference).should eq(JSON.parse(%({"scale":1,"mode":"plain","trim":false})))
+      # New sidecars hold no settings: the defaults apply.
+      database.settings(entry.reference).should eq(JSON.parse("{}"))
+      database.effective_settings(entry.reference).should eq(JSON.parse(%({"scale":1,"mode":"plain","trim":false})))
       database.import(entry.reference).open(&.gets_to_end).should eq("hi")
       database.import(entry.reference)
       imports.size.should eq(1)
@@ -98,7 +106,7 @@ describe "import settings" do
     expect_raises(ArgumentError, /at most 4/) { importer.validate_settings(JSON.parse(%({"platforms":{"ios":{"scale":9}}}))) }
     expect_raises(ArgumentError, /must be a JSON object/) { importer.validate_settings(JSON.parse(%({"platforms":{"ios":1}}))) }
 
-    Content::Importer.resolve_settings(settings, [] of String).should eq(JSON.parse(%({"scale":1,"mode":"shout","trim":false})))
+    Content::Importer.resolve_settings(settings, [] of String).should eq(JSON.parse(%({"mode":"shout"})))
     Content::Importer.resolve_settings(settings, ["desktop", "metal"])["scale"].should eq(JSON::Any.new(3_i64))
     Content::Importer.resolve_settings(settings, ["metal", "ios"])["scale"].should eq(JSON::Any.new(2_i64))
 

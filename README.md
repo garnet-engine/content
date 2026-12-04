@@ -126,8 +126,11 @@ has a sidecar named `<file>.garnet.json` beside it:
 The GUID is the asset's stable identity, separate from its editable path.
 It survives renames as long as the sidecar moves with the file; `move`
 renames both. `kind` selects an importer, the optional `id` is a readable
-logical ID, and `settings` are the per-asset import settings. Code and
-documents can refer to an asset by GUID, logical ID or path.
+logical ID, and `settings` are the per-asset import settings: only the ones
+that differ from the importer's defaults. An optional `labels` list tags the
+asset (`["biome:coast", "keep"]`), and fields other tools add (such as a
+`status`) survive every rewrite. Code and documents can refer to an asset by
+GUID, logical ID or path.
 
 ```crystal
 database = Garnet::Content::AssetDatabase.new("assets")
@@ -144,11 +147,38 @@ skipped), runs each importer's dependency hook and resolves the returned
 references (GUIDs, logical IDs, or paths relative to the asset) to GUIDs.
 It reports `Added`, `Modified`, `Moved` and `Removed` changes. `track(path,
 kind, id:)` starts tracking a file without a registered extension, and
-`update(reference, settings:, id:)` rewrites a sidecar. Directories starting
-with `.` are skipped, and so is every file an `ignore { |path| ... }`
-predicate claims (given its package-relative path). The editor uses that for
-the side files documents keep beside their main file, so an importer never
-claims them.
+`update(reference, settings:, id:, labels:)` rewrites a sidecar (labels
+apply at once). Directories starting with `.` are skipped, and so is every
+file an `ignore { |path| ... }` predicate claims (given its package-relative
+path). The editor uses that for the side files documents keep beside their
+main file, so an importer never claims them. `Entry#size` and
+`Entry#modified` give the source file's size and modification time.
+
+#### Persistent index
+
+When a database is opened with an artifact cache folder (`cache:`, as a
+project's editor and CLI do), what a scan learns is kept in
+`asset-index.json` beside it (`.garnet/asset-index.json` for a project;
+`index: path` moves it and `persist_index: false` turns it off). A
+database opened on a bare folder keeps no index, so tests and build steps
+write nothing into the folder until they import. The first scan of
+a new database reads it: an asset whose file and sidecar keep their
+modification times and sizes comes from the index without reading either,
+and a file that was touched but hashes the same keeps its recorded
+dependencies. A kind's entries are read again when its importer's version
+changes, and a missing or damaged index is rebuilt. Lookups by GUID, logical
+ID and path are hash lookups.
+
+`tools/bench_asset_index.cr` generates a project and times opening it. With
+10,000 assets on an M-series Mac (release build):
+
+| Step | Time |
+| --- | --- |
+| First scan, writing every sidecar | 3.2 s |
+| Opening without an index | 1.5 s |
+| Opening with the index | 0.17 s |
+| Opening with the index after 100 files changed | 0.13 s |
+| Rescanning in the same process, nothing changed | 0.09 s (0.76 s before lookups were hashed) |
 
 ### Importers and the artifact cache
 
@@ -164,11 +194,18 @@ wraps a block. `importer.load(database.import(id))` decodes the artifact.
 An importer describes the settings it reads with `settings_fields`, an
 array of `SettingField` (a `:boolean`, `:number`, `:integer`, `:string` or
 `:choice` with its default, label, range or options); tools such as the
-editor's inspector edit them from that description. New sidecars start with
-each field's default. `database.update(id, settings:)` checks them with
-`importer.validate_settings` (filling missing fields and rejecting unknown
-keys or bad values with `AssetError`), and the next `scan` reports the asset
-modified; its next `import` misses the cache and imports it again.
+editor's inspector edit them from that description. New sidecars start
+without settings, and sidecars only ever hold the settings that differ from
+the defaults: `database.update(id, settings:)` checks them with
+`importer.validate_settings`, which rejects unknown keys or bad values with
+`AssetError` and drops values equal to their default, so a later change to
+an importer's default reaches every asset that never chose otherwise. Imports
+and thumbnails get `importer.complete_settings`, the defaults filled in, so
+artifact keys are the same whether a default is written or not. The next
+`scan` reports the asset modified, and its next `import` misses the cache
+and imports it again. `database.pinned_defaults(id)` lists the default
+values an older sidecar still repeats, and `database.compact_sidecars`
+rewrites every such sidecar without them.
 `database.reimport(id)` imports again even when the artifact is cached,
 replacing the artifact only once the new import succeeds.
 `LoaderImporter.new(kind, extensions, settings_fields: [...])` passes the
@@ -278,7 +315,7 @@ modes, its MCP server, the CLI) shares them:
 
 * **Search.** `find("kind:texture in:ui -is:used crate")` parses an
   `AssetQuery`: bare words match the path or logical ID; `kind:`, `ext:`,
-  `in:` (a folder and below), `id:`, `uses:`, `usedby:` and `is:` (`used`,
+  `in:` (a folder and below), `id:`, `label:`, `uses:`, `usedby:` and `is:` (`used`,
   `named`, `failed`, `stale`, `missing`) filter, and `-` negates a term.
   `folders` lists every folder that holds an asset.
 * **Moves that keep references.** References by GUID or logical ID
@@ -289,6 +326,16 @@ modes, its MCP server, the CLI) shares them:
   GUID) and rewrites those references in JSON sources; references in other
   files are in `MovePlan#unfixable`. `rename(reference, name)` moves within
   the folder.
+* **Folder moves.** `plan_move_folder(from, to)` lists every asset in the
+  folder with its new path, the assets outside it that depend on them and
+  the references by path to rewrite (into, out of and within the folder) as
+  a `FolderMovePlan`; `move_folder(from, to)` moves the folder in one rename
+  (untracked files included) and rewrites them. `rename_folder(from, name)`
+  renames it in place.
+* **Copying files in.** `copy_in(paths, folder)` copies files and folders
+  from outside the asset root (files dropped from the OS) into an asset
+  folder, renaming any that would replace a file (`crate 2.png`), scans and
+  returns the new asset paths.
 * **Trash.** `trash(reference)` moves an asset and its sidecar to
   `.garnet/trash/<guid>/` (skipped by `scan`) and returns a `TrashedAsset`;
   `restore(guid)` puts it back with its GUID, logical ID and settings, and

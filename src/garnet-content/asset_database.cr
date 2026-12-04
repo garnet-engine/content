@@ -22,13 +22,24 @@ module Garnet::Content
   # * `kind` selects the registered `Importer`.
   # * `id` is an optional readable logical ID. Code and documents can refer to
   #   an asset by its `id` or its GUID (`Entry#reference` prefers the `id`).
-  # * `settings` are the per-asset import settings.
+  # * `settings` are the per-asset import settings: only those that differ
+  #   from the importer's defaults (see `Importer#validate_settings`).
+  # * `labels` is an optional list of labels (`"biome:coast"`, `"keep"`)
+  #   that searches match with `label:` (see `AssetQuery`).
   #
   # `#scan` creates sidecars for new files whose extension belongs to a
   # registered importer, records each file's SHA-256 revision, runs the
   # importer's dependency extraction hook and reports what changed. Directories
   # starting with `.` are skipped; derived artifacts live in `.garnet/artifacts`
   # by default.
+  #
+  # When the database is given an artifact cache folder (as a project's
+  # is), what a scan learns is kept in a persistent index beside it
+  # (`#index_path`), so a new database over a large project rereads only
+  # what changed: an asset
+  # whose file and sidecar keep their modification times and sizes is
+  # taken from the index without reading either, and one whose file was
+  # touched but hashes the same keeps its recorded dependencies.
   #
   # ```
   # database = Garnet::Content::AssetDatabase.new("assets")
@@ -54,6 +65,14 @@ module Garnet::Content
     # One change reported by `#scan`.
     record Change, kind : ChangeKind, guid : String, reference : String, path : String, previous_path : String? = nil
 
+    # When a source file and its sidecar last changed, and their sizes:
+    # modification seconds, nanoseconds and size of each. A scan rereads
+    # an asset only when its stamp changed.
+    alias Stamp = Tuple(Int64, Int32, Int64, Int64, Int32, Int64)
+
+    # A stamp no file has, which forces the next scan to reread an asset.
+    STALE_STAMP = {0_i64, 0, -1_i64, 0_i64, 0, -1_i64}
+
     # One tracked asset.
     class Entry
       # Returns the stable GUID, the package-relative path and the kind.
@@ -62,18 +81,33 @@ module Garnet::Content
       getter id : String?
       # Returns the SHA-256 revision of the source file.
       getter revision : String
-      # Returns the per-asset import settings.
+      # Returns the per-asset import settings: those that differ from the
+      # importer's defaults, with per-platform overrides.
       getter settings : JSON::Any
+      # The asset's labels, as its sidecar lists them.
+      getter labels : Array(String)
       # Returns the GUIDs of resolved dependencies.
       getter dependencies : Array(String)
       # Returns references the dependency hook reported that match no asset.
       getter unresolved : Array(String)
-      protected property stamp : Tuple(Time, Int64, Time)
+      protected property stamp : Stamp
       protected property raw_dependencies : Array(String)
+      protected setter labels : Array(String)
 
-      protected def initialize(@guid, @path, @kind, @id, @revision, @settings, @raw_dependencies, @stamp)
+      protected def initialize(@guid, @path, @kind, @id, @revision, @settings, @raw_dependencies, @stamp,
+                               @labels = [] of String)
         @dependencies = [] of String
         @unresolved = [] of String
+      end
+
+      # The source file's size in bytes, as of the last scan.
+      def size : Int64
+        @stamp[2]
+      end
+
+      # When the source file last changed, as of the last scan.
+      def modified : Time
+        Time.unix(@stamp[0]) + @stamp[1].nanoseconds
       end
 
       # Returns the logical ID when present, otherwise the GUID.
@@ -99,19 +133,41 @@ module Garnet::Content
     # base settings. A build sets them from its target, such as
     # `["desktop", "metal"]` or `["ios", "metal"]`.
     property platforms : Array(String) = [] of String
+    # Where the persistent index lives, or nil when the database keeps
+    # none (see `AssetIndex`).
+    getter index_path : String?
     @importers = {} of String => Importer
     @ignores = [] of String -> Bool
     @entries = {} of String => Entry
     @references = {} of String => Set(String)
+    # Entries by path and by logical ID, rebuilt with `@entries`.
+    @by_path = {} of String => Entry
+    @by_id = {} of String => Entry
+    # Entries read from the persistent index, by path, until the first scan.
+    @indexed : Hash(String, Entry)?
+    @index_dirty = false
 
     # Opens the asset directory *root*. Artifacts default to `<root>/.garnet/artifacts`.
-    # *platforms* sets `#platforms`.
-    def initialize(root : String, *, cache : String? = nil, platforms : Enumerable(String) = [] of String)
+    # *platforms* sets `#platforms`. With a *cache* folder, the persistent
+    # index defaults to `asset-index.json` beside it (so a project's
+    # `.garnet/artifacts` gets `.garnet/asset-index.json`); pass *index* to
+    # put it elsewhere, or `persist_index: false` to keep none. Without
+    # either, the database keeps no index, so opening a folder of assets
+    # in a test or a build step writes nothing into it until it imports.
+    def initialize(root : String, *, cache : String? = nil, platforms : Enumerable(String) = [] of String,
+                   index : String? = nil, persist_index : Bool = true)
       @platforms = platforms.to_a
       @root = File.realpath(root)
       raise AssetError.new("Asset root must be a directory") unless Dir.exists?(@root)
       @cache = ArtifactCache.new(cache || File.join(@root, ".garnet", "artifacts"))
       @import_log = ImportLog.new(@cache.directory)
+      @index_path = if !persist_index
+                      nil
+                    elsif index
+                      index
+                    elsif cache
+                      File.join(File.dirname(@cache.directory), "asset-index.json")
+                    end
     end
 
     # Registers the importer for its kind. Duplicate kinds raise `ArgumentError`.
@@ -163,12 +219,16 @@ module Garnet::Content
 
     # Starts tracking the file at package-relative *path* with *kind*.
     #
-    # Writes its sidecar and returns the new entry. Raises if it is already tracked.
-    def track(path : String, kind : String, *, id : String? = nil, settings : JSON::Any? = nil) : Entry
+    # Writes its sidecar and returns the new entry. Raises if it is already
+    # tracked. *settings* are checked by the kind's importer, which keeps
+    # only those that differ from its defaults.
+    def track(path : String, kind : String, *, id : String? = nil, settings : JSON::Any? = nil,
+              labels : Enumerable(String) = [] of String) : Entry
       relative = normalize(path)
       raise AssetError.new("#{relative} is already tracked") if File.exists?(absolute(relative) + SIDECAR)
       raise AssetError.new("Duplicate asset ID #{id}") if id && entry?(id)
-      write_sidecar(relative, UUID.random.to_s, kind, id, settings || @importers[kind]?.try(&.default_settings) || empty_settings)
+      checked = settings.try { |values| check_settings(relative, kind, values) } || empty_settings
+      write_sidecar(relative, UUID.random.to_s, kind, id, checked, labels: clean_labels(labels))
       scan
       entry?(relative) || raise AssetError.new("Could not track #{relative}")
     end
@@ -178,25 +238,40 @@ module Garnet::Content
     # Unchanged files (same size and modification times as the file and its
     # sidecar) are not reread. Dependencies are resolved after all files are known.
     def scan : Array(Change)
+      read_index
       found = {} of String => Entry
-      changes = [] of Change
       each_file do |relative|
         sidecar = absolute(relative) + SIDECAR
-        unless File.exists?(sidecar)
+        sidecar_info = File.info?(sidecar)
+        unless sidecar_info
           importer = importer_for(relative)
           next unless importer
-          write_sidecar(relative, UUID.random.to_s, importer.kind, nil, importer.default_settings)
+          write_sidecar(relative, UUID.random.to_s, importer.kind, nil, empty_settings)
+          sidecar_info = File.info(sidecar)
         end
-        entry = load_entry(relative, sidecar, found)
+        entry = load_entry(relative, sidecar, sidecar_info, found)
         found[entry.guid] = entry
       end
+      changes = changes_since(found)
+      @index_dirty ||= !changes.empty? || (@indexed.try(&.size) || found.size) != found.size
+      @indexed = nil
+      @entries = found
+      rebuild_lookup
+      resolve_dependencies
+      write_index
+      changes
+    end
+
+    # What changed between the entries the last scan found and *found*.
+    private def changes_since(found : Hash(String, Entry)) : Array(Change)
+      changes = [] of Change
       @entries.each do |guid, previous|
         if current = found[guid]?
           if current.path != previous.path
             changes << Change.new(:moved, guid, current.reference, current.path, previous.path)
           elsif current.revision != previous.revision || current.settings != previous.settings ||
                 current.raw_dependencies != previous.raw_dependencies || current.kind != previous.kind ||
-                current.id != previous.id
+                current.id != previous.id || current.labels != previous.labels
             changes << Change.new(:modified, guid, current.reference, current.path)
           end
         else
@@ -206,8 +281,6 @@ module Garnet::Content
       found.each do |guid, entry|
         changes << Change.new(:added, guid, entry.reference, entry.path) unless @entries.has_key?(guid)
       end
-      @entries = found
-      resolve_dependencies
       changes
     end
 
@@ -220,18 +293,20 @@ module Garnet::Content
 
     # Returns the entry for a GUID, logical ID or package-relative path, or `nil`.
     def entry?(reference : String) : Entry?
-      @entries[reference]? ||
-        @entries.each_value.find { |entry| entry.id == reference } ||
-        @entries.each_value.find { |entry| entry.path == reference } ||
-        path_entry?(reference)
+      @entries[reference]? || @by_id[reference]? || @by_path[reference]? || path_entry?(reference)
     end
 
     # On Windows, finds an entry by a path written with `\\` separators.
     private def path_entry?(reference : String) : Entry?
       posix = posix_separators(reference)
       return if posix == reference
-      path = Path.posix(posix).normalize.to_s
-      @entries.each_value.find { |entry| entry.path == path }
+      @by_path[Path.posix(posix).normalize.to_s]?
+    end
+
+    private def rebuild_lookup : Nil
+      @by_path = @entries.each_value.to_h { |entry| {entry.path, entry} }
+      @by_id = {} of String => Entry
+      @entries.each_value { |entry| entry.id.try { |id| @by_id[id] = entry } }
     end
 
     # Returns the entry for *reference*, raising `AssetError` if it is unknown.
@@ -261,29 +336,70 @@ module Garnet::Content
     end
 
     # Returns the settings *reference* imports with: its sidecar settings
-    # with the overrides for `#platforms` applied.
+    # with the overrides for `#platforms` applied, and the importer's
+    # defaults for the rest.
     def effective_settings(reference : String) : JSON::Any
-      Importer.resolve_settings(entry(reference).settings, @platforms)
+      resolved(entry(reference))
     end
 
-    # Replaces the sidecar data of *reference*. Takes effect on the next `#scan`,
-    # which reports the asset as modified.
-    def update(reference : String, *, settings : JSON::Any? = nil, id : String? = nil) : Nil
+    # The settings *entry* imports with (see `#effective_settings`).
+    private def resolved(entry : Entry) : JSON::Any
+      settings = Importer.resolve_settings(entry.settings, @platforms)
+      @importers[entry.kind]?.try(&.complete_settings(settings)) || settings
+    end
+
+    # Replaces the sidecar data of *reference*: its import *settings*
+    # (checked by its importer, which keeps only those that differ from its
+    # defaults), logical *id* or *labels*. Labels take effect at once;
+    # settings and the ID on the next `#scan`, which reports the asset as
+    # modified.
+    def update(reference : String, *, settings : JSON::Any? = nil, id : String? = nil,
+               labels : Enumerable(String)? = nil) : Nil
       current = entry(reference)
       if id && (other = entry?(id)) && !other.same?(current)
         raise AssetError.new("Duplicate asset ID #{id}")
       end
-      if settings && (importer = @importers[current.kind]?)
-        begin
-          settings = importer.validate_settings(settings)
-        rescue error : ArgumentError
-          raise AssetError.new("#{current.path}: #{error.message}")
-        end
-      end
-      write_sidecar(current.path, current.guid, current.kind, id || current.id, settings || current.settings)
+      settings = check_settings(current.path, current.kind, settings) if settings
+      new_labels = labels.try { |list| clean_labels(list) } || current.labels
+      write_sidecar(current.path, current.guid, current.kind, id || current.id, settings || current.settings, labels: new_labels)
+      current.labels = new_labels
       # The rewrite may land within the file system's timestamp resolution
       # of the last scan; forget the stamp so the next scan rereads it.
-      current.stamp = {Time::UNIX_EPOCH, -1_i64, Time::UNIX_EPOCH}
+      current.stamp = STALE_STAMP
+      @index_dirty = true
+    end
+
+    # *settings* for asset *path* of *kind*, checked by its importer.
+    private def check_settings(path : String, kind : String, settings : JSON::Any) : JSON::Any
+      importer = @importers[kind]? || return settings
+      importer.validate_settings(settings)
+    rescue error : ArgumentError
+      raise AssetError.new("#{path}: #{error.message}")
+    end
+
+    # *labels* trimmed, without blanks or repeats, in order.
+    private def clean_labels(labels : Enumerable(String)) : Array(String)
+      labels.map(&.strip).reject!(&.empty?).uniq!
+    end
+
+    # The settings keys of *reference*'s sidecar that only repeat its
+    # importer's defaults (sidecars written before defaults were left out
+    # have them); `#compact_sidecars` removes them.
+    def pinned_defaults(reference : String) : Array(String)
+      current = entry(reference)
+      @importers[current.kind]?.try(&.default_keys(current.settings)) || [] of String
+    end
+
+    # Rewrites every sidecar whose settings repeat importer defaults
+    # (`#pinned_defaults`) without them, and returns those assets' paths.
+    # Imports are unchanged: the defaults apply either way. Takes effect on
+    # the next `#scan`.
+    def compact_sidecars : Array(String)
+      entries.compact_map do |current|
+        next if pinned_defaults(current.guid).empty?
+        update(current.guid, settings: current.settings)
+        current.path
+      end
     end
 
     # Returns the derived artifact of *reference*, importing it on a cache miss.
@@ -315,7 +431,7 @@ module Garnet::Content
     def import_task(reference : String) : ImportTask?
       current = entry(reference)
       importer = @importers[current.kind]? || return
-      settings = Importer.resolve_settings(current.settings, @platforms)
+      settings = resolved(current)
       ImportTask.new(current.guid, @cache.key(current.revision, settings, importer), absolute(current.path),
         current.revision, settings, importer, @cache, @import_log)
     end
@@ -332,7 +448,7 @@ module Garnet::Content
     def artifact_key(reference : String) : String?
       current = entry(reference)
       importer = @importers[current.kind]? || return
-      @cache.key(current.revision, Importer.resolve_settings(current.settings, @platforms), importer)
+      @cache.key(current.revision, resolved(current), importer)
     end
 
     # The artifact of *reference*'s newest successful import, if it is
@@ -372,7 +488,7 @@ module Garnet::Content
     def thumbnail_task(reference : String) : ThumbnailTask?
       current = entry(reference)
       return unless importer = @importers[current.kind]?
-      settings = Importer.resolve_settings(current.settings, @platforms)
+      settings = resolved(current)
       key = Content.sha256("thumbnail\0#{@cache.key(current.revision, settings, importer)}")
       ThumbnailTask.new(current.guid, key, absolute(current.path), settings, importer, @cache)
     end
@@ -484,7 +600,36 @@ module Garnet::Content
       File.join([File.realpath(existing)] + missing)
     end
 
-    private def load_entry(relative : String, sidecar : String, found : Hash(String, Entry)) : Entry
+    # The entry for *relative*: the one the last scan or the index knows
+    # when the file and sidecar keep their stamp, else read from disk.
+    private def load_entry(relative : String, sidecar : String, sidecar_info : File::Info, found : Hash(String, Entry)) : Entry
+      file = File.info(absolute(relative))
+      stamp = AssetDatabase.stamp(file, sidecar_info)
+      previous = @by_path[relative]? || @indexed.try(&.[relative]?)
+      if previous && previous.stamp == stamp && !found.has_key?(previous.guid)
+        return previous
+      end
+      @index_dirty = true
+      guid, kind, id, settings, labels = read_sidecar(relative, sidecar)
+      if found.has_key?(guid)
+        guid = UUID.random.to_s
+        write_sidecar(relative, guid, kind, nil, settings, labels: labels)
+        id = nil
+        stamp = AssetDatabase.stamp(file, File.info(sidecar))
+      end
+      previous = nil unless previous && previous.guid == guid
+      source = FileSource.new(absolute(relative))
+      # A touched file whose content hashes the same, under the same kind
+      # and settings, keeps its recorded dependencies.
+      raw = if previous && previous.revision == source.revision && previous.kind == kind && previous.settings == settings
+              previous.raw_dependencies
+            else
+              raw_dependencies(source, kind, settings)
+            end
+      Entry.new(guid, relative, kind, id, source.revision, settings, raw, stamp, labels)
+    end
+
+    private def read_sidecar(relative : String, sidecar : String) : {String, String, String?, JSON::Any, Array(String)}
       data = begin
         JSON.parse(File.read(sidecar))
       rescue ex : JSON::ParseException
@@ -492,22 +637,20 @@ module Garnet::Content
       end
       guid = data["guid"]?.try(&.as_s?) || raise AssetError.new("Sidecar #{relative}#{SIDECAR} requires a guid")
       kind = data["kind"]?.try(&.as_s?) || raise AssetError.new("Sidecar #{relative}#{SIDECAR} requires a kind")
-      id = data["id"]?.try(&.as_s?)
-      settings = data["settings"]? || empty_settings
-      if found.has_key?(guid)
-        guid = UUID.random.to_s
-        write_sidecar(relative, guid, kind, nil, settings)
-        id = nil
-      end
-      file = File.info(absolute(relative))
-      stamp = {file.modification_time, file.size, File.info(sidecar).modification_time}
-      previous = @entries[guid]?
-      if previous && previous.stamp == stamp && previous.path == relative
-        return previous
-      end
-      source = FileSource.new(absolute(relative))
-      raw = @importers[kind]?.try(&.dependencies(source, settings)) || [] of String
-      Entry.new(guid, relative, kind, id, source.revision, settings, raw, stamp)
+      labels = data["labels"]?.try(&.as_a?).try(&.compact_map(&.as_s?)) || [] of String
+      {guid, kind, data["id"]?.try(&.as_s?), data["settings"]? || empty_settings, labels}
+    end
+
+    # The references *kind*'s importer reports in *source*.
+    private def raw_dependencies(source : FileSource, kind : String, settings : JSON::Any) : Array(String)
+      importer = @importers[kind]? || return [] of String
+      importer.dependencies(source, importer.complete_settings(settings))
+    end
+
+    # The `Stamp` of a source file and its sidecar.
+    protected def self.stamp(file : File::Info, sidecar : File::Info) : Stamp
+      modified, side = file.modification_time, sidecar.modification_time
+      {modified.to_unix, modified.nanosecond, file.size, side.to_unix, side.nanosecond, sidecar.size}
     end
 
     private def resolve_dependencies : Nil
@@ -515,7 +658,7 @@ module Garnet::Content
         resolved = [] of String
         missing = [] of String
         entry.raw_dependencies.each do |reference|
-          target = entry?(reference) || entry?(normalize_from(entry.path, reference))
+          target = entry?(reference) || @by_path[normalize_from(entry.path, reference)]?
           if target && target.guid != entry.guid
             resolved << target.guid unless resolved.includes?(target.guid)
           else
@@ -532,11 +675,21 @@ module Garnet::Content
       reference
     end
 
-    private def write_sidecar(relative : String, guid : String, kind : String, id : String?, settings : JSON::Any) : Nil
+    # Writes *relative*'s sidecar, keeping any fields other tools added
+    # (such as a `status`).
+    private def write_sidecar(relative : String, guid : String, kind : String, id : String?, settings : JSON::Any,
+                              *, labels : Array(String) = [] of String) : Nil
+      path = absolute(relative) + SIDECAR
+      extra = begin
+        File.file?(path) ? JSON.parse(File.read(path)).as_h? : nil
+      rescue JSON::ParseException
+        nil
+      end
       data = {"guid" => JSON::Any.new(guid), "kind" => JSON::Any.new(kind)}
       data["id"] = JSON::Any.new(id) if id
       data["settings"] = settings
-      path = absolute(relative) + SIDECAR
+      data["labels"] = JSON::Any.new(labels.map { |label| JSON::Any.new(label) }) unless labels.empty?
+      extra.try &.each { |key, value| data[key] = value unless key.in?("guid", "kind", "id", "settings", "labels") }
       temp = File.tempfile(".sidecar-", dir: File.dirname(path))
       begin
         temp.puts(JSON::Any.new(data).to_pretty_json)
@@ -605,4 +758,5 @@ module Garnet::Content
   end
 end
 
+require "./asset_index"
 require "./asset_library"
