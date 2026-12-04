@@ -64,6 +64,17 @@ describe "Garnet::Content::AssetDatabase persistent index" do
     end
   end
 
+  it "never brings back from the index a file an ignore predicate now claims" do
+    with_index_project do |root|
+      open_database(root, CountingImporter.new).scan.size.should eq(2)
+      reopened = open_database(root, CountingImporter.new)
+      reopened.ignore(&.ends_with?("two.txt"))
+      reopened.scan
+      reopened.entry?("a/two.txt").should be_nil
+      reopened.entry?("a/one.txt").should_not be_nil
+    end
+  end
+
   it "rereads assets whose file or sidecar changed, keeping dependencies of content that hashes the same" do
     with_index_project do |root|
       open_database(root, CountingImporter.new).scan
