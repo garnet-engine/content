@@ -37,7 +37,7 @@ ensure
 end
 
 private def open_database(root : String, importer : CountingImporter, **options) : Garnet::Content::AssetDatabase
-  database = Garnet::Content::AssetDatabase.new(root, **options)
+  database = Garnet::Content::AssetDatabase.new(root, **options, cache: File.join(root, ".garnet", "artifacts"))
   database.register(importer)
   database
 end
@@ -50,7 +50,7 @@ describe "Garnet::Content::AssetDatabase persistent index" do
       database.scan.size.should eq(2)
       first.scans.should eq(2)
       index = database.index_path || fail "no index"
-      index.should eq(File.join(database.root, ".garnet", "asset-index.json"))
+      index.should eq(File.join(root, ".garnet", "asset-index.json"))
       File.file?(index).should be_true
 
       second = CountingImporter.new
@@ -110,6 +110,11 @@ describe "Garnet::Content::AssetDatabase persistent index" do
       off.index_path.should be_nil
       off.scan
       File.exists?(File.join(root, ".garnet", "asset-index.json")).should be_false
+      # Without a cache folder of its own choosing, a database keeps no index.
+      plain = Garnet::Content::AssetDatabase.new(root)
+      plain.index_path.should be_nil
+      plain.scan
+      Dir.exists?(File.join(root, ".garnet")).should be_false
 
       custom = File.join(root, ".cache", "index.json")
       open_database(root, CountingImporter.new, index: custom).scan

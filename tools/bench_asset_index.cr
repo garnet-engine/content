@@ -42,7 +42,7 @@ count = (ARGV[0]? || "10000").to_i
 root = File.join(Dir.tempdir, "garnet-index-bench-#{Random::Secure.hex(4)}")
 
 def open_database(root : String, *, index : Bool) : Garnet::Content::AssetDatabase
-  database = Garnet::Content::AssetDatabase.new(root, persist_index: index)
+  database = Garnet::Content::AssetDatabase.new(root, cache: File.join(root, ".garnet", "artifacts"), persist_index: index)
   database.register(BenchImporter.new)
   database
 end

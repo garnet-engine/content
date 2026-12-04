@@ -156,9 +156,12 @@ main file, so an importer never claims them. `Entry#size` and
 
 #### Persistent index
 
-What a scan learns is kept in `asset-index.json` beside the artifact cache
-(`.garnet/asset-index.json` by default; `AssetDatabase.new(root, index:
-path)` moves it and `persist_index: false` turns it off). The first scan of
+When a database is opened with an artifact cache folder (`cache:`, as a
+project's editor and CLI do), what a scan learns is kept in
+`asset-index.json` beside it (`.garnet/asset-index.json` for a project;
+`index: path` moves it and `persist_index: false` turns it off). A
+database opened on a bare folder keeps no index, so tests and build steps
+write nothing into the folder until they import. The first scan of
 a new database reads it: an asset whose file and sidecar keep their
 modification times and sizes comes from the index without reading either,
 and a file that was touched but hashes the same keeps its recorded

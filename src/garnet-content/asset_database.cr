@@ -33,9 +33,10 @@ module Garnet::Content
   # starting with `.` are skipped; derived artifacts live in `.garnet/artifacts`
   # by default.
   #
-  # What a scan learns is kept in a persistent index beside the artifact
-  # cache (`#index_path`, `.garnet/asset-index.json` by default), so a new
-  # database over a large project rereads only what changed: an asset
+  # When the database is given an artifact cache folder (as a project's
+  # is), what a scan learns is kept in a persistent index beside it
+  # (`#index_path`), so a new database over a large project rereads only
+  # what changed: an asset
   # whose file and sidecar keep their modification times and sizes is
   # taken from the index without reading either, and one whose file was
   # touched but hashes the same keeps its recorded dependencies.
@@ -147,9 +148,12 @@ module Garnet::Content
     @index_dirty = false
 
     # Opens the asset directory *root*. Artifacts default to `<root>/.garnet/artifacts`.
-    # *platforms* sets `#platforms`. The persistent index defaults to
-    # `asset-index.json` beside the artifact cache's folder; pass *index*
-    # to put it elsewhere, or `persist_index: false` to keep none.
+    # *platforms* sets `#platforms`. With a *cache* folder, the persistent
+    # index defaults to `asset-index.json` beside it (so a project's
+    # `.garnet/artifacts` gets `.garnet/asset-index.json`); pass *index* to
+    # put it elsewhere, or `persist_index: false` to keep none. Without
+    # either, the database keeps no index, so opening a folder of assets
+    # in a test or a build step writes nothing into it until it imports.
     def initialize(root : String, *, cache : String? = nil, platforms : Enumerable(String) = [] of String,
                    index : String? = nil, persist_index : Bool = true)
       @platforms = platforms.to_a
@@ -157,7 +161,13 @@ module Garnet::Content
       raise AssetError.new("Asset root must be a directory") unless Dir.exists?(@root)
       @cache = ArtifactCache.new(cache || File.join(@root, ".garnet", "artifacts"))
       @import_log = ImportLog.new(@cache.directory)
-      @index_path = persist_index ? (index || File.join(File.dirname(@cache.directory), "asset-index.json")) : nil
+      @index_path = if !persist_index
+                      nil
+                    elsif index
+                      index
+                    elsif cache
+                      File.join(File.dirname(@cache.directory), "asset-index.json")
+                    end
     end
 
     # Registers the importer for its kind. Duplicate kinds raise `ArgumentError`.
