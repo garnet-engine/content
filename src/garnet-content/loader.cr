@@ -49,10 +49,14 @@ module Garnet::Content
 
     # Runs the decode steps, stopping between them once the request is
     # canceled, and records the outcome unless the request was canceled.
-    protected def execute(manifest : Manifest, root : Path, keys : Array(String),
+    protected def execute(manifest : Manifest, root : Path | VFS | Pak, keys : Array(String),
                           on_error : Proc(Asset, Exception, Exception)?, & : Hash(String, Source) -> T) : T forall T
       raise Canceled.new if canceled?
-      sources = manifest.resolve(root, keys, on_error: on_error)
+      sources = case root
+                in Path then manifest.resolve(root, keys, on_error: on_error)
+                in VFS  then manifest.resolve(root, keys, on_error: on_error)
+                in Pak  then manifest.resolve(root, keys, on_error: on_error)
+                end
       raise Canceled.new if canceled?
       value = yield sources
       @phase.compare_and_set(PENDING, READY, :acquire_release, :relaxed)
@@ -281,7 +285,7 @@ module Garnet::Content
     @lock = Thread::Mutex.new
     @requests = [] of Tracked
     @closed = false
-    @root : Path
+    @root : Path | VFS | Pak
     @thread : DecodeThread?
     @owner = Thread.current
     getter manifest : Manifest
@@ -290,15 +294,22 @@ module Garnet::Content
     # Returns the pool decode jobs run on when `#pooled?`.
     getter jobs : Garnet::Jobs
 
-    # Creates a loader for the assets in *manifest*, stored under *root*.
+    # Creates a loader for the assets in *manifest*, stored under *root*
+    # (a filesystem directory, a layered `VFS`, or a `.pak` archive).
     #
     # *jobs* runs decodes when it has workers; otherwise the loader starts its
     # own thread (see the class documentation).
-    def initialize(@manifest : Manifest, root : Path | String, @capacity : Int32 = 16, *,
+    def initialize(@manifest : Manifest, root : Path | String | VFS | Pak, @capacity : Int32 = 16, *,
                    @jobs : Garnet::Jobs = Garnet::Jobs.shared)
       raise ArgumentError.new("Asset request capacity must be positive") unless capacity > 0
-      @root = Path.new(File.realpath(root))
-      raise ArgumentError.new("Asset root must be a directory") unless Dir.exists?(@root)
+      @root = case root
+              when VFS, Pak
+                root
+              else
+                resolved = Path.new(File.realpath(root))
+                raise ArgumentError.new("Asset root must be a directory") unless Dir.exists?(resolved)
+                resolved
+              end
       unless @jobs.parallel?
         thread = DecodeThread.new
         thread.start

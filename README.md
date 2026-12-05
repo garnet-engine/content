@@ -19,9 +19,9 @@ end
 
 Implement `Source#open : IO` to supply custom storage. Each open must reproduce the same content revision or fail, with its own cursor and lifetime. A decoder may require seekable IO or support sequential readers; not every Crystal IO can seek. Playback time seeking belongs to the decoder/player, not the byte source.
 
-`MemorySource.new(bytes)` copies once and opens independent read-only readers over the retained immutable storage. Readers expose no backing slice. `FileSource` stores an absolute path and SHA-256 revision. Construction hashes using a bounded buffer; opening validates that revision on the opened file and rewinds it. Cached native content does not reopen the source. Reload publishes a new FileSource/resource descriptor. Missing files or changed revisions fail explicitly on the next load, not by silently changing an old resource's contents.
+`MemorySource.new(bytes)` copies once and opens independent read-only readers over the retained immutable storage. Readers expose no backing slice. `FileSource` stores an absolute path, SHA-256 revision, and stat stamp (`mtime` + `size`). Construction hashes using a bounded buffer; on `#open`, `Verify::Stat` (default) checks the opened descriptor's stat metadata and skips re-hashing when unchanged, falling back to SHA-256 verification only if metadata changed (pass `verify: FileSource::Verify::Hash` to always re-hash, or `Verify::None` to skip open checks). Cached native content does not reopen the source. Reload publishes a new FileSource/resource descriptor. Missing files or changed revisions fail explicitly on the next load, not by silently changing an old resource's contents.
 
-Published files must not be modified in place while a reader is active. Publish replacements atomically (or use immutable versioned files); a path/hash is not an OS snapshot or protection against a writer changing bytes during a read. Current file opening intentionally spends an extra sequential read verifying the revision. It does not keep whole-file bytes in memory.
+Published files must not be modified in place while a reader is active. Publish replacements atomically (or use immutable versioned files or `.pak` archives); a path/hash is not an OS snapshot or protection against a writer changing bytes during a read. `FileSource` does not keep whole-file bytes in memory.
 
 Source implementations may be read concurrently if their storage is immutable. Open IO instances are mutable cursor state owned by one consumer. The block overload always closes, including when decoding raises. Memory retention is a property of the chosen source, not a requirement of all resources.
 
@@ -356,19 +356,36 @@ modes, its MCP server, the CLI) shares them:
   may call; bytes are cached by `ThumbnailTask#key`, which changes with the
   source, its settings and the importer.
 
+### Archives (`.pak`) and Virtual File System (`VFS`)
+
+`Pak` packs an asset directory into a single versioned binary archive (`"GPAK"` v1) with 16-byte aligned payloads, a sorted index table with per-entry SHA-256 digests, optional pure-Crystal LZ4 block compression (automatically skipped for already-compressed formats such as `.png`, `.ktx2`, `.ogg`, `.mp3`), and zero external native dependencies. On macOS and Linux, `Pak.open(..., mmap: true)` maps the archive read-only; uncompressed entries open as seekable slice readers without copying the full entry into memory.
+
+`VFS` layers multiple mounts (`PakMount`, `DirectoryMount`, `MemoryMount`) ordered by descending priority (ties prefer newer mounts), with optional virtual prefixes for base content, DLC packs, and mod overrides. Both `Manifest#resolve` and `Loader.new` accept a `VFS` or `Pak` directly alongside loose directories.
+
+```crystal
+Garnet::Content::Pak.pack("assets", "assets.pak", manifest: manifest)
+
+vfs = Garnet::Content::VFS.new
+vfs.mount_pak("assets.pak", priority: 0, name: "base")
+vfs.mount_pak("dlc.pak", priority: 10, name: "dlc")
+vfs.mount_directory("mods/custom", priority: 20, name: "mod")
+
+loader = Garnet::Content::Loader.new(manifest, vfs)
+```
+
 ### Watching for changes
 
-`Watcher.new(database, interval)` rescans at most once per interval when
-`poll` is called on the owner thread. On changes it builds one replacement
-manifest and calls `ResidentSet#reimport` on each subscribed set, so changed
-assets and their leased dependents publish together. `on_change` reports
-the changes to tools.
+`Watcher.new(database, interval, native: true)` uses an OS-native file watcher (`FSEvents` on macOS, `inotify` on Linux, `FindFirstChangeNotificationW` on Windows) so idle `#poll` calls do not traverse the asset tree. When the OS reports changes (or when falling back to interval polling via `native: false` or on platforms without a native backend), it rescans at most once per interval, builds one replacement manifest, and calls `ResidentSet#reimport` on each subscribed set so changed assets and their leased dependents publish together. Call `#close` on shutdown to release the OS watcher handle. `on_change` reports the changes to tools.
 
 ```crystal
 watcher = Garnet::Content::Watcher.new(database)
 watcher.subscribe(textures) # loaded with database.manifest and database.root
-loop do
-  watcher.poll
-  textures.pump
+begin
+  loop do
+    watcher.poll
+    textures.pump
+  end
+ensure
+  watcher.close
 end
 ```
