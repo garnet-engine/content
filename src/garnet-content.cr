@@ -194,29 +194,69 @@ module Garnet::Content
     end
   end
 
-  # Records a SHA-256 digest of the file at construction.
+  # Records a SHA-256 digest and stat stamp of the file at construction.
   #
-  # Each open verifies the file contents against the saved digest and raises
-  # `ChangedSource` if they differ. Reading the file requires filesystem access.
+  # Verification on `#open` is controlled by `Verify`:
+  # - `Verify::Stat` (default): checks modification time (nanosecond precision)
+  #   and file size on the opened descriptor, skipping full-file SHA-256
+  #   re-hashing when unchanged and falling back to SHA-256 comparison if the
+  #   stat metadata changed.
+  # - `Verify::Hash`: always re-hashes the entire file on every `#open`.
+  # - `Verify::None`: skips open-time verification.
   class FileSource < Source
+    enum Verify
+      None
+      Stat
+      Hash
+    end
+
     getter path : String
     getter revision : String
+    getter verify : Verify
+    @stamp : {Int64, Int32, Int64}
 
-    def initialize(path : String)
+    def initialize(path : String, *, @verify : Verify = Verify::Stat, revision : String? = nil)
       @path = File.expand_path(path)
-      @revision = File.open(@path, "rb") { |io| checksum(io) }
+      if revision
+        info = File.info(@path)
+        @stamp = FileSource.stamp(info)
+        @revision = revision
+      else
+        @revision, @stamp = File.open(@path, "rb") do |io|
+          info = io.info
+          {checksum(io), FileSource.stamp(info)}
+        end
+      end
     end
 
     def open : IO
       io = File.open(path, "rb")
       begin
-        raise ChangedSource.new("Content changed: #{path}") unless checksum(io) == revision
-        io.rewind
-        io
+        case @verify
+        in .none?
+          io
+        in .stat?
+          current = FileSource.stamp(io.info)
+          unless current == @stamp
+            raise ChangedSource.new("Content changed: #{path}") unless checksum(io) == revision
+            @stamp = current
+            io.rewind
+          end
+          io
+        in .hash?
+          raise ChangedSource.new("Content changed: #{path}") unless checksum(io) == revision
+          io.rewind
+          io
+        end
       rescue error
         io.close
         raise error
       end
+    end
+
+    protected def self.stamp(info : File::Info) : {Int64, Int32, Int64}
+      modified = info.modification_time
+      {modified.to_unix, modified.nanosecond, info.size}
     end
 
     private def checksum(io : IO) : String
@@ -225,9 +265,13 @@ module Garnet::Content
   end
 end
 
+require "./garnet-content/lz4"
+require "./garnet-content/pak"
+require "./garnet-content/vfs"
 require "./garnet-content/manifest"
 require "./garnet-content/loader"
 require "./garnet-content/resident_set"
 require "./garnet-content/importer"
 require "./garnet-content/asset_database"
+require "./garnet-content/native_watcher"
 require "./garnet-content/watcher"

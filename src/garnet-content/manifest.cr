@@ -85,6 +85,29 @@ module Garnet::Content
       end)
     end
 
+    # Returns a copy of this manifest with SHA-256 digests populated from *vfs*.
+    def with_digests(vfs : VFS) : self
+      self.class.new(@assets.values.map do |asset|
+        source = vfs.source(asset.path)
+        digest = source_revision(source)
+        if (expected = asset.sha256) && expected != digest
+          raise ChangedSource.new("Asset digest mismatch: #{asset.id}")
+        end
+        Asset.new(asset.id, asset.path, asset.dependencies, digest, kind: asset.kind, guid: asset.guid)
+      end)
+    end
+
+    # Returns a copy of this manifest with SHA-256 digests populated from *pak*.
+    def with_digests(pak : Pak) : self
+      self.class.new(@assets.values.map do |asset|
+        source = pak.source(asset.path)
+        if (expected = asset.sha256) && expected != source.revision
+          raise ChangedSource.new("Asset digest mismatch: #{asset.id}")
+        end
+        Asset.new(asset.id, asset.path, asset.dependencies, source.revision, kind: asset.kind, guid: asset.guid)
+      end)
+    end
+
     # Lists the assets in declaration order.
     def assets : Array(Asset)
       @assets.values
@@ -106,6 +129,26 @@ module Garnet::Content
       directory = Path.new(File.realpath(root))
       closure(ids).to_h do |entry|
         {entry.id, checked_source(directory, entry).as(Source)}
+      rescue error
+        raise on_error ? on_error.call(entry, error) : error
+      end
+    end
+
+    # Resolves *ids* (and their dependencies) through a layered `VFS`.
+    def resolve(vfs : VFS, ids : Enumerable(String), *,
+                on_error : Proc(Asset, Exception, Exception)? = nil) : Hash(String, Source)
+      closure(ids).to_h do |entry|
+        {entry.id, checked_vfs_source(vfs, entry)}
+      rescue error
+        raise on_error ? on_error.call(entry, error) : error
+      end
+    end
+
+    # Resolves *ids* (and their dependencies) directly from a `Pak` archive.
+    def resolve(pak : Pak, ids : Enumerable(String), *,
+                on_error : Proc(Asset, Exception, Exception)? = nil) : Hash(String, Source)
+      closure(ids).to_h do |entry|
+        {entry.id, checked_pak_source(pak, entry).as(Source)}
       rescue error
         raise on_error ? on_error.call(entry, error) : error
       end
@@ -143,6 +186,31 @@ module Garnet::Content
         raise ChangedSource.new("Asset digest mismatch: #{entry.id}")
       end
       source
+    end
+
+    private def checked_vfs_source(vfs : VFS, entry : Asset) : Source
+      source = vfs.source(entry.path)
+      if digest = entry.sha256
+        actual = source_revision(source)
+        raise ChangedSource.new("Asset digest mismatch: #{entry.id}") unless actual == digest
+      end
+      source
+    end
+
+    private def checked_pak_source(pak : Pak, entry : Asset) : PakSource
+      source = pak.source(entry.path)
+      if (digest = entry.sha256) && digest != source.revision
+        raise ChangedSource.new("Asset digest mismatch: #{entry.id}")
+      end
+      source
+    end
+
+    private def source_revision(source : Source) : String
+      case source
+      when FileSource then source.revision
+      when PakSource  then source.revision
+      else                 source.open { |io| Content.sha256(io) }
+      end
     end
   end
 end
