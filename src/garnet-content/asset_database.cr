@@ -724,9 +724,20 @@ module Garnet::Content
     end
 
     private def importer_for(path : String) : Importer?
-      extension = File.extname(path).downcase
-      return if extension.empty?
-      @importers.each_value.find(&.extensions.includes?(extension))
+      base = File.basename(path).downcase
+      best : Importer? = nil
+      best_length = 0
+      @importers.each_value do |importer|
+        importer.extensions.each do |ext|
+          next if ext.empty?
+          normalized = ext.downcase
+          if base.size > normalized.size && base.ends_with?(normalized) && normalized.size > best_length
+            best = importer
+            best_length = normalized.size
+          end
+        end
+      end
+      best
     end
 
     # Package-relative paths always use `/`. On Windows, `\\` is a separator

@@ -232,6 +232,26 @@ describe Garnet::Content::AssetDatabase do
     end
     Garnet::Content::Importer.default?("spec-pair").should be_nil
   end
+
+  it "matches compound extensions by longest suffix during scan" do
+    with_database do |root, database, _importer|
+      generic = Garnet::Content::Importer.loader("json", [".json"], Pair)
+      mixer = Garnet::Content::Importer.loader("mixer", [".mixer.json"], Pair)
+      database.register(generic)
+      database.register(mixer)
+      File.write(File.join(root, "plain.json"), "a 1\n")
+      File.write(File.join(root, "main.mixer.json"), "b 2\n")
+      File.write(File.join(root, ".json"), "c 3\n")
+      database.importer_for?("plain.json").should be(generic)
+      database.importer_for?("main.mixer.json").should be(mixer)
+      database.importer_for?("audio/MAIN.MIXER.JSON").should be(mixer)
+      database.importer_for?(".json").should be_nil
+      database.scan
+      database.kind?("plain.json").should eq("json")
+      database.kind?("main.mixer.json").should eq("mixer")
+      database.kind?(".json").should be_nil
+    end
+  end
 end
 
 describe Garnet::Content::Watcher do
