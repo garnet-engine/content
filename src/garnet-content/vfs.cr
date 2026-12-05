@@ -52,7 +52,7 @@ module Garnet::Content
       end
 
       def source?(path : String) : Source?
-        resolved = resolve_file?(path) || return nil
+        resolved = resolve_file?(path) || return
         FileSource.new(resolved.to_s, verify: @verify)
       end
 
@@ -69,9 +69,9 @@ module Garnet::Content
 
       private def resolve_file?(path : String) : Path?
         candidate = @root.join(path).to_s
-        return nil unless File.file?(candidate)
+        return unless File.file?(candidate)
         resolved = Path.new(File.realpath(candidate))
-        return nil unless resolved.parents.includes?(@root)
+        return unless resolved.parents.includes?(@root)
         resolved
       rescue File::Error
         nil
@@ -109,7 +109,7 @@ module Garnet::Content
       end
 
       def source?(path : String) : Source?
-        return nil if @pak.closed?
+        return if @pak.closed?
         @pak.source?(path, verify: @verify)
       end
 

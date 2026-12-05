@@ -99,7 +99,7 @@ module Garnet::Content
     # native backend or watch setup failed.
     def self.open(root : Path | String) : self?
       resolved = File.realpath(root.to_s)
-      return nil unless Dir.exists?(resolved)
+      return unless Dir.exists?(resolved)
       watch = new(resolved)
       watch.active? ? watch : nil
     rescue

@@ -216,7 +216,7 @@ module Garnet::Content
     # Returns a `PakSource` for *path*, or `nil` if absent.
     def source?(path : String, *, verify : Bool = @verify_on_open) : PakSource?
       raise ClosedError.new("Archive is closed") if closed?
-      found = @by_path[path]? || return nil
+      found = @by_path[path]? || return
       PakSource.new(self, found, verify: verify)
     end
 
@@ -233,7 +233,7 @@ module Garnet::Content
 
     # Reads and parses an embedded `Manifest` (default `"manifest.json"`), or returns `nil`.
     def manifest?(path : String = "manifest.json") : Manifest?
-      found = source?(path) || return nil
+      found = source?(path) || return
       found.open { |io| Manifest.from_json(io) }
     end
 
