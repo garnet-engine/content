@@ -263,7 +263,7 @@ to the earliest registered importer.
 | Shard | Kind | Extensions | Loader |
 | --- | --- | --- | --- |
 | `garnet-graphics-stb` | `texture` | `.png .jpg .jpeg .bmp .tga .gif .psd .pnm .ppm .pgm .ktx2 .hdr .exr` | `Graphics::Texture.load(source, mipmaps:)`; `compression`, `color_space` and `mipmaps` settings (BCn/ASTC KTX2 artifacts via `basisu`, float KTX2 for HDR); thumbnails |
-| `garnet-audio` | `sound` | `.wav .flac .mp3` | `Audio::Sound.load(source)` |
+| `garnet-audio` | `sound` | `.wav .aiff .aif .caf .flac .mp3 .ogg .opus .aac .m4a` | `Audio::Sound.load(source)` |
 | `garnet-text-harfbuzz` | `font` | `.ttf .otf .ttc .otc` | `Text::HarfBuzzFont.load(source)` |
 | `garnet-svg` | `svg` | `.svg` | `SVG::Document.load(source)` |
 | `garnet-lottie` | `lottie` | none (use `track`) | `Lottie::Document.load(source)` |
