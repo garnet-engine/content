@@ -215,19 +215,18 @@ module Garnet::Content
   class Loader
     # :nodoc:
     #
-    # The loader's own decode thread, used when its `Jobs` pool has no
-    # workers. It only touches `Thread::Mutex` and `Thread::ConditionVariable`,
-    # which are safe across threads in builds without `-Dpreview_mt`.
+    # The loader's own isolated decode thread (`Garnet::OwnerThread`), used
+    # when its `Jobs` pool has no workers.
     class DecodeThread
       @lock = Thread::Mutex.new
       @work = Thread::ConditionVariable.new
       @finished = Thread::ConditionVariable.new
       @queue = Deque(Proc(Nil)).new
       @closed = false
-      @thread : Thread? = nil
+      @thread : Garnet::OwnerThread? = nil
 
       def start : Nil
-        @thread = Thread.new("garnet-assets") { run }
+        @thread = Garnet::OwnerThread.new("garnet-assets") { run }
       end
 
       def push(job : Proc(Nil)) : Nil
