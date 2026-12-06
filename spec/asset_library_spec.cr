@@ -235,7 +235,7 @@ describe "Garnet::Content::AssetDatabase library services" do
       task = database.import_task("art/spare.txt") || fail "no task"
       task.key.should eq(database.artifact_key("art/spare.txt"))
       channel = Channel(String).new(1)
-      Thread.new { channel.send(File.read(task.run.path)) }.join
+      Garnet::OwnerThread.new("spec-import") { channel.send(File.read(task.run.path)) }.join
       channel.receive.should eq("spare")
       database.import_status("art/spare.txt").try(&.failed?).should be_false
       database.import_task("level.one").should_not be_nil
@@ -249,7 +249,7 @@ describe "Garnet::Content::AssetDatabase library services" do
       task = database.thumbnail_task("art/spare.txt") || fail "no task"
       task.cached?.should be_false
       channel = Channel(Bytes?).new(1)
-      Thread.new { channel.send(task.run) }.join
+      Garnet::OwnerThread.new("spec-thumbnail") { channel.send(task.run) }.join
       String.new(channel.receive || fail "no thumbnail").should eq("thumb:sp")
       task.cached?.should be_true
       database.thumbnail("art/spare.txt").try { |bytes| String.new(bytes) }.should eq("thumb:sp")
