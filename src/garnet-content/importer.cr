@@ -85,6 +85,18 @@ module Garnet::Content
       [] of String
     end
 
+    # Reports whether this importer claims the untracked file at *path*
+    # (on disk at *absolute_path*). Defaults to matching `#extensions`
+    # (supporting compound suffixes such as `.music.json` and `.sfxbank.json`).
+    def claims?(path : String, absolute_path : String) : Bool
+      base = File.basename(path).downcase
+      extensions.any? do |ext|
+        next false if ext.empty?
+        normalized = ext.downcase
+        base.size > normalized.size && base.ends_with?(normalized)
+      end
+    end
+
     # Returns the output version. Changing it invalidates cached artifacts.
     def version : Int32
       1

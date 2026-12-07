@@ -136,6 +136,8 @@ module Garnet::Content
     # Where the persistent index lives, or nil when the database keeps
     # none (see `AssetIndex`).
     getter index_path : String?
+    # Monotonic revision bumped whenever the database's entry table changes.
+    getter revision : UInt64 = 0_u64
     @importers = {} of String => Importer
     @ignores = [] of String -> Bool
     @entries = {} of String => Entry
@@ -303,10 +305,16 @@ module Garnet::Content
       @by_path[Path.posix(posix).normalize.to_s]?
     end
 
+    # Number of tracked entries without allocating or sorting.
+    def size : Int32
+      @entries.size
+    end
+
     private def rebuild_lookup : Nil
       @by_path = @entries.each_value.to_h { |entry| {entry.path, entry} }
       @by_id = {} of String => Entry
       @entries.each_value { |entry| entry.id.try { |id| @by_id[id] = entry } }
+      @revision &+= 1_u64
     end
 
     # Returns the entry for *reference*, raising `AssetError` if it is unknown.
@@ -725,19 +733,20 @@ module Garnet::Content
 
     private def importer_for(path : String) : Importer?
       base = File.basename(path).downcase
+      full = absolute(path)
       best : Importer? = nil
       best_length = 0
       @importers.each_value do |importer|
         importer.extensions.each do |ext|
           next if ext.empty?
           normalized = ext.downcase
-          if base.size > normalized.size && base.ends_with?(normalized) && normalized.size > best_length
+          if base.size > normalized.size && base.ends_with?(normalized) && normalized.size > best_length && importer.claims?(path, full)
             best = importer
             best_length = normalized.size
           end
         end
       end
-      best
+      best || @importers.each_value.find(&.claims?(path, full))
     end
 
     # Package-relative paths always use `/`. On Windows, `\\` is a separator
