@@ -342,6 +342,8 @@ modes, its MCP server, the CLI) shares them:
   `trashed` lists what the trash holds.
 * **Import status.** Every import is recorded in an `ImportLog`
   (`import-log.json` in the cache directory, so it outlives the database).
+  A reader can safely check the last good artifact while a background
+  import writes the log, even if both fibers share a scheduler.
   `import_status(reference)` says whether the latest import failed and
   why, and which artifact last imported cleanly; `artifact_key` is the key
   the current source and settings import to. `artifact(reference,

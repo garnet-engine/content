@@ -133,6 +133,18 @@ module Garnet::Content
       {% end %}
     end
 
+    def bytesize : Int32
+      @bytes.size
+    end
+
+    # Copies the full retained payload into *destination* without allocating an
+    # intermediate `Reader`. Returns `false` if *destination* size differs.
+    def copy_into(destination : Bytes) : Bool
+      return false unless destination.size == @bytes.size
+      destination.copy_from(@bytes) unless @bytes.empty?
+      true
+    end
+
     def open : IO
       Reader.new(@bytes)
     end
@@ -261,6 +273,94 @@ module Garnet::Content
 
     private def checksum(io : IO) : String
       Content.sha256(io)
+    end
+  end
+
+  # A read-only byte range inside a `FileSource` (for example, an embedded
+  # image buffer view inside a `.glb` archive). Retains only the file metadata
+  # and range bounds instead of copying multi-megabyte payloads into RAM.
+  class FileSliceSource < Source
+    getter file : FileSource
+    getter offset : Int64
+    getter length : Int64
+
+    def initialize(@file : FileSource, @offset : Int64, @length : Int64)
+      raise ArgumentError.new("Invalid file slice range") if @offset < 0 || @length < 0
+    end
+
+    def path : String
+      @file.path
+    end
+
+    def open : IO
+      io = @file.open
+      begin
+        io.seek(@offset, IO::Seek::Set)
+        Reader.new(io, @offset, @length)
+      rescue error
+        io.close
+        raise error
+      end
+    end
+
+    private class Reader < IO
+      @position = 0_i64
+      @closed = false
+
+      def initialize(@io : IO, @base : Int64, @length : Int64)
+      end
+
+      def read(slice : Bytes) : Int32
+        check
+        remaining = @length - @position
+        return 0 if remaining <= 0
+        limit = slice.size.to_i64 < remaining ? slice.size : remaining.to_i32
+        count = @io.read(slice[0, limit])
+        @position += count
+        count
+      end
+
+      def write(slice : Bytes) : Nil
+        raise IO::Error.new("Content reader is read-only")
+      end
+
+      def pos : Int64
+        check
+        @position
+      end
+
+      def seek(offset, whence : IO::Seek = IO::Seek::Set)
+        check
+        base = case whence
+               when .set?     then 0_i64
+               when .current? then @position
+               when .end?     then @length
+               else                raise IO::Error.new("Invalid seek origin")
+               end
+        position = base + offset
+        raise IO::Error.new("Seek outside content") unless 0 <= position <= @length
+        @io.seek(@base + position, IO::Seek::Set)
+        @position = position
+        self
+      end
+
+      def rewind
+        seek(0)
+      end
+
+      def close
+        return if @closed
+        @closed = true
+        @io.close
+      end
+
+      def closed? : Bool
+        @closed
+      end
+
+      private def check
+        raise IO::Error.new("Content reader is closed") if @closed
+      end
     end
   end
 end
