@@ -38,7 +38,9 @@ module Garnet::Content
 
     getter path : String
     @statuses = {} of String => ImportStatus
-    @lock = Thread::Mutex.new
+    # File operations in save may suspend and resume on a different
+    # worker. Keep the critical section owned by the writing fiber.
+    @lock = Mutex.new
 
     def initialize(directory : String)
       @path = File.join(directory, FILE)
